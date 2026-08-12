@@ -1,5 +1,5 @@
 [package]
-name = "opendal-socks5-layer"
+name = "opendal-proxy-layer"
 version = "0.1.0"
 edition = "2021"
 # MSRV-aware dependency resolution, so a 1.85 toolchain picks dependency
@@ -8,10 +8,10 @@ resolver = "3"
 # Matches OpenDAL 0.55's own MSRV.
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "An OpenDAL layer that routes storage traffic through a SOCKS5 proxy."
-repository = "https://github.com/kilerd/opendal-socks5-layer"
+description = "An OpenDAL layer that routes storage traffic through an HTTP or SOCKS5 proxy."
+repository = "https://github.com/Kilerd/opendal-proxy-layer"
 readme = "README.md"
-keywords = ["opendal", "socks5", "proxy", "storage"]
+keywords = ["opendal", "proxy", "socks5", "storage"]
 categories = ["network-programming"]
 
 [features]
@@ -38,3 +38,5 @@ opendal = { version = "0.55", default-features = false, features = [
     "services-http",
 ] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+# Used only to assert the Proxy-Authorization header an HTTP proxy receives.
+base64 = "0.22"

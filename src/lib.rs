@@ -1,7 +1,7 @@
 //! An [OpenDAL](https://opendal.apache.org) layer that routes storage traffic
-//! through a SOCKS5 proxy.
+//! through an HTTP or SOCKS5 proxy.
 //!
-//! [`Socks5Layer`] builds a proxy-configured HTTP client and installs it into
+//! [`ProxyLayer`] builds a proxy-configured HTTP client and installs it into
 //! the operator, so every HTTP-based service (S3, OSS, COS, GCS, WebDAV,
 //! OneDrive, Dropbox, ...) reaches its endpoint through the proxy.
 //!
@@ -10,15 +10,26 @@
 //! ```no_run
 //! use opendal::services;
 //! use opendal::Operator;
-//! use opendal_socks5_layer::Socks5Config;
+//! use opendal_proxy_layer::ProxyConfig;
 //!
 //! let op = Operator::new(services::S3::default().bucket("my-bucket"))?
 //!     .layer(
-//!         Socks5Config::new("127.0.0.1:1080")
+//!         ProxyConfig::socks5("127.0.0.1:1080")
 //!             .with_auth("user", "secret") // optional proxy credentials
 //!             .build_layer()?,
 //!     )
 //!     .finish();
+//! # Ok::<(), opendal::Error>(())
+//! ```
+//!
+//! Use [`ProxyConfig::http`] for an HTTP proxy, or [`ProxyConfig::from_url`]
+//! when the proxy comes from configuration as a URL:
+//!
+//! ```
+//! use opendal_proxy_layer::ProxyConfig;
+//!
+//! let layer = ProxyConfig::http("127.0.0.1:8080").build_layer()?;
+//! let from_env = ProxyConfig::from_url("socks5h://user:secret@127.0.0.1:1080")?.build_layer()?;
 //! # Ok::<(), opendal::Error>(())
 //! ```
 //!
@@ -45,21 +56,29 @@ use opendal::Error;
 use opendal::ErrorKind;
 use opendal::Result;
 
-/// Configuration for the SOCKS5 proxy.
+/// The proxy protocol, used to derive a URL scheme from a bare `host:port`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Protocol {
+    Http,
+    Https,
+    Socks5,
+}
+
+/// Configuration for the proxy that OpenDAL traffic should be routed through.
 ///
-/// DNS is resolved on the proxy side by default (`socks5h`), which is almost
-/// always what you want: it avoids leaking DNS queries and lets the proxy
-/// resolve names only it can reach. Call [`remote_dns(false)`](Self::remote_dns)
-/// to resolve locally (`socks5`) instead.
+/// Pick a constructor per protocol — [`http`](Self::http),
+/// [`https`](Self::https), [`socks5`](Self::socks5) — or parse a URL with
+/// [`from_url`](Self::from_url).
 #[derive(Clone)]
-pub struct Socks5Config {
-    /// Proxy endpoint. Either `host:port` (the scheme is derived from
-    /// [`remote_dns`](Self::remote_dns)) or a full `socks5://` / `socks5h://`
-    /// URL, in which case the embedded scheme wins.
+pub struct ProxyConfig {
+    /// Protocol used to build the URL when `address` carries no scheme.
+    protocol: Protocol,
+    /// Proxy endpoint: either `host:port` or a full URL. A URL is passed to
+    /// reqwest verbatim, so its scheme wins over `protocol`.
     address: String,
     /// Optional username/password authentication for the proxy.
     auth: Option<(String, String)>,
-    /// `true` -> `socks5h` (proxy-side DNS); `false` -> `socks5` (local DNS).
+    /// SOCKS5 only: `true` -> `socks5h` (proxy-side DNS), `false` -> `socks5`.
     remote_dns: bool,
     /// Timeout for establishing the connection to the proxy.
     connect_timeout: Option<Duration>,
@@ -67,14 +86,10 @@ pub struct Socks5Config {
     timeout: Option<Duration>,
 }
 
-impl Socks5Config {
-    /// Create a config for the proxy reachable at `address`.
-    ///
-    /// `address` is normally `host:port` (e.g. `"127.0.0.1:1080"`). A full
-    /// `socks5://` / `socks5h://` URL is also accepted and its scheme takes
-    /// precedence over [`remote_dns`](Self::remote_dns).
-    pub fn new(address: impl Into<String>) -> Self {
+impl ProxyConfig {
+    fn new(protocol: Protocol, address: impl Into<String>) -> Self {
         Self {
+            protocol,
             address: address.into(),
             auth: None,
             remote_dns: true,
@@ -83,16 +98,85 @@ impl Socks5Config {
         }
     }
 
+    /// Route through a SOCKS5 proxy at `address` (e.g. `"127.0.0.1:1080"`).
+    ///
+    /// DNS is resolved on the proxy side by default (`socks5h`); see
+    /// [`remote_dns`](Self::remote_dns).
+    pub fn socks5(address: impl Into<String>) -> Self {
+        Self::new(Protocol::Socks5, address)
+    }
+
+    /// Route through an HTTP proxy at `address` (e.g. `"127.0.0.1:8080"`).
+    pub fn http(address: impl Into<String>) -> Self {
+        Self::new(Protocol::Http, address)
+    }
+
+    /// Route through an HTTP proxy reached over TLS (an `https://` proxy).
+    ///
+    /// This is about the hop to the proxy itself, not the destination; an
+    /// [`http`](Self::http) proxy still serves HTTPS destinations via CONNECT.
+    pub fn https(address: impl Into<String>) -> Self {
+        Self::new(Protocol::Https, address)
+    }
+
+    /// Parse a full proxy URL, e.g. from configuration or `ALL_PROXY`.
+    ///
+    /// Supported schemes are `http`, `https`, `socks5` and `socks5h`.
+    /// Credentials may be embedded as userinfo
+    /// (`socks5h://user:secret@127.0.0.1:1080`); [`with_auth`](Self::with_auth)
+    /// overrides them.
+    pub fn from_url(url: impl Into<String>) -> Result<Self> {
+        let url = url.into();
+        // Deliberately vague: the URL may carry credentials, so it must never
+        // reach an error message or log.
+        let scheme = url
+            .split_once("://")
+            .map(|(scheme, _)| scheme)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::ConfigInvalid,
+                    "proxy url must include a scheme, e.g. socks5h://host:port",
+                )
+            })?;
+
+        let (protocol, remote_dns) = match scheme {
+            "http" => (Protocol::Http, true),
+            "https" => (Protocol::Https, true),
+            "socks5" => (Protocol::Socks5, false),
+            "socks5h" => (Protocol::Socks5, true),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::ConfigInvalid,
+                    "unsupported proxy scheme, expected http, https, socks5 or socks5h",
+                )
+                .with_context("scheme", scheme.to_string()))
+            }
+        };
+
+        Ok(Self {
+            protocol,
+            address: url,
+            auth: None,
+            remote_dns,
+            connect_timeout: None,
+            timeout: None,
+        })
+    }
+
     /// Set username/password authentication for the proxy.
     pub fn with_auth(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
         self.auth = Some((username.into(), password.into()));
         self
     }
 
-    /// Choose where DNS resolution happens.
+    /// Choose where DNS resolution happens. SOCKS5 only.
     ///
     /// `true` (default) uses `socks5h`: the proxy resolves hostnames.
     /// `false` uses `socks5`: the client resolves and sends an IP to the proxy.
+    ///
+    /// This has no effect on HTTP proxies, which always resolve the
+    /// destination themselves, nor when the address is a full URL, whose
+    /// scheme already states the choice.
     pub fn remote_dns(mut self, remote: bool) -> Self {
         self.remote_dns = remote;
         self
@@ -110,21 +194,43 @@ impl Socks5Config {
         self
     }
 
+    /// The URL scheme implied by the protocol and DNS mode.
+    fn scheme(&self) -> &'static str {
+        match self.protocol {
+            Protocol::Http => "http",
+            Protocol::Https => "https",
+            Protocol::Socks5 if self.remote_dns => "socks5h",
+            Protocol::Socks5 => "socks5",
+        }
+    }
+
     /// The fully-qualified proxy URL that will be handed to reqwest.
     fn proxy_url(&self) -> String {
         if self.address.contains("://") {
             self.address.clone()
         } else {
-            let scheme = if self.remote_dns { "socks5h" } else { "socks5" };
-            format!("{scheme}://{}", self.address)
+            format!("{}://{}", self.scheme(), self.address)
+        }
+    }
+
+    /// The address with any userinfo removed, safe to log.
+    fn redacted_address(&self) -> String {
+        let (prefix, rest) = match self.address.split_once("://") {
+            Some((scheme, rest)) => (format!("{scheme}://"), rest),
+            None => (String::new(), self.address.as_str()),
+        };
+
+        match rest.rsplit_once('@') {
+            Some((_, host)) => format!("{prefix}<redacted>@{host}"),
+            None => format!("{prefix}{rest}"),
         }
     }
 
     /// Build the [`reqwest::Proxy`] described by this config.
     fn proxy(&self) -> Result<reqwest::Proxy> {
         let mut proxy = reqwest::Proxy::all(self.proxy_url()).map_err(|err| {
-            Error::new(ErrorKind::ConfigInvalid, "invalid socks5 proxy address")
-                .with_context("address", self.address.clone())
+            Error::new(ErrorKind::ConfigInvalid, "invalid proxy address")
+                .with_context("address", self.redacted_address())
                 .set_source(err)
         })?;
         if let Some((username, password)) = &self.auth {
@@ -157,7 +263,7 @@ impl Socks5Config {
             .apply(reqwest::Client::builder())?
             .build()
             .map_err(|err| {
-                Error::new(ErrorKind::Unexpected, "failed to build socks5 http client")
+                Error::new(ErrorKind::Unexpected, "failed to build proxy http client")
                     .set_source(err)
             })?;
         // `reqwest::Client` implements `HttpFetch`, so this is the supported
@@ -165,22 +271,22 @@ impl Socks5Config {
         Ok(HttpClient::with(client))
     }
 
-    /// Build the [`Socks5Layer`] described by this config.
+    /// Build the [`ProxyLayer`] described by this config.
     ///
     /// Fails if the proxy address is malformed or the HTTP client cannot be
     /// built, so applying the returned layer is infallible.
-    pub fn build_layer(&self) -> Result<Socks5Layer> {
-        Ok(Socks5Layer::new(self.build_client()?))
+    pub fn build_layer(&self) -> Result<ProxyLayer> {
+        Ok(ProxyLayer::new(self.build_client()?))
     }
 }
 
 /// Redacts the proxy credentials so they never leak into logs.
-impl std::fmt::Debug for Socks5Config {
+impl std::fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Socks5Config")
-            .field("address", &self.address)
+        f.debug_struct("ProxyConfig")
+            .field("scheme", &self.scheme())
+            .field("address", &self.redacted_address())
             .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
-            .field("remote_dns", &self.remote_dns)
             .field("connect_timeout", &self.connect_timeout)
             .field("timeout", &self.timeout)
             .finish()
@@ -188,18 +294,18 @@ impl std::fmt::Debug for Socks5Config {
 }
 
 /// An OpenDAL [`Layer`] that routes the operator's HTTP traffic through a
-/// SOCKS5 proxy.
+/// proxy.
 ///
-/// Build one via [`Socks5Config::build_layer`].
+/// Build one via [`ProxyConfig::build_layer`].
 #[derive(Clone)]
-pub struct Socks5Layer {
+pub struct ProxyLayer {
     inner: HttpClientLayer,
 }
 
-impl Socks5Layer {
+impl ProxyLayer {
     /// Wrap an already-built proxy [`HttpClient`] as a layer.
     ///
-    /// Most callers want [`Socks5Config::build_layer`] instead.
+    /// Most callers want [`ProxyConfig::build_layer`] instead.
     pub fn new(client: HttpClient) -> Self {
         Self {
             inner: HttpClientLayer::new(client),
@@ -207,7 +313,7 @@ impl Socks5Layer {
     }
 }
 
-impl<A: Access> Layer<A> for Socks5Layer {
+impl<A: Access> Layer<A> for ProxyLayer {
     // Reuse OpenDAL's own pass-through accessor. It is not exported by name,
     // so we project it through the associated type.
     type LayeredAccess = <HttpClientLayer as Layer<A>>::LayeredAccess;
@@ -217,9 +323,9 @@ impl<A: Access> Layer<A> for Socks5Layer {
     }
 }
 
-impl std::fmt::Debug for Socks5Layer {
+impl std::fmt::Debug for ProxyLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Socks5Layer").finish_non_exhaustive()
+        f.debug_struct("ProxyLayer").finish_non_exhaustive()
     }
 }
 
@@ -228,34 +334,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_remote_dns() {
+    fn socks5_defaults_to_remote_dns() {
         assert_eq!(
-            Socks5Config::new("127.0.0.1:1080").proxy_url(),
+            ProxyConfig::socks5("127.0.0.1:1080").proxy_url(),
             "socks5h://127.0.0.1:1080"
         );
     }
 
     #[test]
-    fn local_dns_uses_socks5_scheme() {
-        let cfg = Socks5Config::new("127.0.0.1:1080").remote_dns(false);
+    fn socks5_local_dns_uses_socks5_scheme() {
+        let cfg = ProxyConfig::socks5("127.0.0.1:1080").remote_dns(false);
         assert_eq!(cfg.proxy_url(), "socks5://127.0.0.1:1080");
+    }
+
+    #[test]
+    fn http_and_https_schemes() {
+        assert_eq!(
+            ProxyConfig::http("127.0.0.1:8080").proxy_url(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            ProxyConfig::https("127.0.0.1:8443").proxy_url(),
+            "https://127.0.0.1:8443"
+        );
+    }
+
+    #[test]
+    fn remote_dns_does_not_affect_http() {
+        let cfg = ProxyConfig::http("127.0.0.1:8080").remote_dns(false);
+        assert_eq!(cfg.proxy_url(), "http://127.0.0.1:8080");
     }
 
     #[test]
     fn explicit_scheme_is_preserved() {
         // A full URL wins over the remote_dns flag.
-        let cfg = Socks5Config::new("socks5://proxy.internal:1080").remote_dns(true);
+        let cfg = ProxyConfig::socks5("socks5://proxy.internal:1080").remote_dns(true);
         assert_eq!(cfg.proxy_url(), "socks5://proxy.internal:1080");
     }
 
     #[test]
-    fn builds_layer_without_auth() {
-        assert!(Socks5Config::new("127.0.0.1:1080").build_layer().is_ok());
+    fn from_url_accepts_supported_schemes() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "https://127.0.0.1:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://127.0.0.1:1080",
+        ] {
+            let cfg = ProxyConfig::from_url(url).unwrap();
+            assert_eq!(cfg.proxy_url(), url);
+        }
+    }
+
+    #[test]
+    fn from_url_rejects_unsupported_scheme() {
+        let err = ProxyConfig::from_url("ftp://127.0.0.1:21").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
+    }
+
+    #[test]
+    fn from_url_requires_a_scheme() {
+        let err = ProxyConfig::from_url("127.0.0.1:1080").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
     }
 
     #[test]
     fn builds_layer_with_auth_and_timeouts() {
-        let layer = Socks5Config::new("127.0.0.1:1080")
+        let layer = ProxyConfig::socks5("127.0.0.1:1080")
             .with_auth("user", "secret")
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30))
@@ -266,17 +410,35 @@ mod tests {
     #[test]
     fn rejects_malformed_address() {
         // Spaces are not valid in a URL authority, so proxy construction fails.
-        let err = Socks5Config::new("bad address with spaces").build_layer();
+        let err = ProxyConfig::http("bad address with spaces").build_layer();
         assert!(err.is_err());
         assert_eq!(err.unwrap_err().kind(), ErrorKind::ConfigInvalid);
     }
 
     #[test]
     fn debug_redacts_credentials() {
-        let cfg = Socks5Config::new("127.0.0.1:1080").with_auth("user", "topsecret");
+        let cfg = ProxyConfig::socks5("127.0.0.1:1080").with_auth("user", "topsecret");
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("topsecret"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn debug_redacts_credentials_embedded_in_url() {
+        let cfg = ProxyConfig::from_url("socks5h://user:topsecret@127.0.0.1:1080").unwrap();
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("topsecret"));
+        assert!(rendered.contains("socks5h://<redacted>@127.0.0.1:1080"));
+    }
+
+    /// A malformed URL must not echo its credentials into the error.
+    #[test]
+    fn errors_do_not_leak_credentials() {
+        let err = ProxyConfig::from_url("http://user:topsecret@bad host:8080")
+            .unwrap()
+            .build_layer()
+            .unwrap_err();
+        assert!(!format!("{err:?}").contains("topsecret"));
     }
 
     /// The layer must satisfy OpenDAL's `Layer` bound and keep the operator
@@ -286,7 +448,7 @@ mod tests {
     async fn layer_applies_and_is_transparent() {
         let op = opendal::Operator::new(opendal::services::Memory::default())
             .unwrap()
-            .layer(Socks5Config::new("127.0.0.1:1080").build_layer().unwrap())
+            .layer(ProxyConfig::socks5("127.0.0.1:1080").build_layer().unwrap())
             .finish();
 
         op.write("test", "data").await.unwrap();
