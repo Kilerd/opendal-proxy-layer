@@ -5,9 +5,12 @@
 An [OpenDAL](https://opendal.apache.org) layer that routes storage traffic through an HTTP or SOCKS5
 proxy.
 
-It is built on OpenDAL 0.55's `HttpClientLayer` mechanism: the layer replaces the operator's HTTP
-client with one that dials through the proxy, so every HTTP-based service (S3, OSS, COS, GCS, WebDAV,
-OneDrive, Dropbox, ...) reaches its endpoint through it.
+The layer replaces the operator's HTTP transport with one that dials through the proxy, so every
+HTTP-based service (S3, OSS, COS, GCS, WebDAV, OneDrive, Dropbox, ...) reaches its endpoint through
+it.
+
+It depends on `opendal-core` rather than the `opendal` facade — a layer needs none of the services.
+Since the facade re-exports core, the layer applies to an `Operator` obtained from either crate.
 
 ## Usage
 
@@ -16,13 +19,11 @@ use opendal::services;
 use opendal::Operator;
 use opendal_proxy_layer::ProxyConfig;
 
-let op = Operator::new(services::S3::default().bucket("my-bucket"))?
-    .layer(
-        ProxyConfig::socks5("127.0.0.1:1080")
-            .with_auth("user", "secret") // optional proxy credentials
-            .build_layer()?,
-    )
-    .finish();
+let op = Operator::new(services::S3::default().bucket("my-bucket"))?.layer(
+    ProxyConfig::socks5("127.0.0.1:1080")
+        .with_auth("user", "secret") // optional proxy credentials
+        .build_layer()?,
+);
 ```
 
 `ProxyLayer` is `Clone`, so a single layer value can be reused across multiple operators.
@@ -54,7 +55,8 @@ the hop to the proxy itself — a plain `http` proxy still serves HTTPS destinat
 | `connect_timeout(d)` | Timeout for establishing the connection to the proxy |
 | `timeout(d)` | Overall per-request timeout |
 
-`build_client()` returns the underlying `opendal::raw::HttpClient`, and `apply(reqwest::ClientBuilder)`
+`build_transport()` returns the `HttpTransporter` for installing on an `OperationContext` directly,
+`build_client()` returns the underlying `reqwest::Client`, and `apply(reqwest::ClientBuilder)`
 exposes the reqwest-level seam for composing the proxy with custom root certificates, connection pool
 tuning, and so on.
 
@@ -66,22 +68,26 @@ embedded in a URL, and no error message echoes the raw address.
 - Only HTTP-based services are affected. Services without a transport (`fs`, `memory`) and services
   with their own non-HTTP transport (`ftp`, `sftp`) are unaffected — applying the layer is harmless
   there, but it does nothing.
-- The layer *replaces* the operator's HTTP client rather than wrapping it, so apply it before other
-  layers that customize the client. Layers that sit above the HTTP client (retry, logging, metrics)
-  are unaffected.
+- The layer *replaces* the HTTP transport rather than wrapping it — a proxy decides how connections
+  are made, so there is nothing to forward to. Apply it before other layers that customize the
+  transport. Layers that sit above the transport (retry, logging, metrics) are unaffected.
 
 ## Features and TLS
 
 The reqwest TLS backend must match the one OpenDAL is compiled with, so that Cargo unifies both to a
 single reqwest:
 
-- `rustls-tls` (default) — matches OpenDAL's default `reqwest/rustls-tls`.
+- `rustls` (default) — matches OpenDAL's default reqwest transport.
 - `native-tls` — enable it with `default-features = false` if OpenDAL uses native-tls.
 
 ## Versions
 
-Targets `opendal = 0.55` (MSRV 1.85). `HttpClientLayer` has been the officially recommended mechanism
-since OpenDAL 0.54, replacing the deprecated `Operator::update_http_client`.
+Targets `opendal-core = 0.58` (MSRV 1.91), and works with the `opendal` facade at the same version.
+
+OpenDAL moved this seam more than once, so for the record: up to 0.53 a proxy could only be set per
+service builder; 0.54 introduced `HttpClientLayer`; 0.58 removed it in favour of the `HttpTransport`
+model, where a layer implements `Layer::apply_context` to swap the transport. This crate implements
+the 0.58 model.
 
 ## Testing
 
@@ -93,7 +99,8 @@ The integration test `tests/proxy_e2e.rs` starts a minimal SOCKS5 server and a m
 alongside an origin HTTP server. It verifies that traffic really goes through the proxy, that
 authentication is negotiated correctly for both protocols (including credentials taken from a URL),
 and that an unreachable proxy makes the request fail — that is, there is no silent fallback to a
-direct connection.
+direct connection. Those tests build the operator through the `opendal` facade, which also proves a
+layer written against `opendal-core` is accepted there.
 
 ## License
 

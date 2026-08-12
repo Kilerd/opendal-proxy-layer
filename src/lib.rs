@@ -1,9 +1,13 @@
 //! An [OpenDAL](https://opendal.apache.org) layer that routes storage traffic
 //! through an HTTP or SOCKS5 proxy.
 //!
-//! [`ProxyLayer`] builds a proxy-configured HTTP client and installs it into
-//! the operator, so every HTTP-based service (S3, OSS, COS, GCS, WebDAV,
-//! OneDrive, Dropbox, ...) reaches its endpoint through the proxy.
+//! [`ProxyLayer`] replaces the operator's HTTP transport with one that dials
+//! through a proxy, so every HTTP-based service (S3, OSS, COS, GCS, WebDAV,
+//! OneDrive, Dropbox, ...) reaches its endpoint through it.
+//!
+//! This crate depends on `opendal-core` rather than the `opendal` facade: a
+//! layer needs none of the services. The facade re-exports core, so the layer
+//! applies to an [`Operator`](opendal_core::Operator) obtained from either.
 //!
 //! # Example
 //!
@@ -12,13 +16,11 @@
 //! use opendal::Operator;
 //! use opendal_proxy_layer::ProxyConfig;
 //!
-//! let op = Operator::new(services::S3::default().bucket("my-bucket"))?
-//!     .layer(
-//!         ProxyConfig::socks5("127.0.0.1:1080")
-//!             .with_auth("user", "secret") // optional proxy credentials
-//!             .build_layer()?,
-//!     )
-//!     .finish();
+//! let op = Operator::new(services::S3::default().bucket("my-bucket"))?.layer(
+//!     ProxyConfig::socks5("127.0.0.1:1080")
+//!         .with_auth("user", "secret") // optional proxy credentials
+//!         .build_layer()?,
+//! );
 //! # Ok::<(), opendal::Error>(())
 //! ```
 //!
@@ -30,7 +32,7 @@
 //!
 //! let layer = ProxyConfig::http("127.0.0.1:8080").build_layer()?;
 //! let from_env = ProxyConfig::from_url("socks5h://user:secret@127.0.0.1:1080")?.build_layer()?;
-//! # Ok::<(), opendal::Error>(())
+//! # Ok::<(), opendal_core::Error>(())
 //! ```
 //!
 //! # Notes
@@ -38,23 +40,25 @@
 //! - Only HTTP-based services are affected. Transport-less services (`fs`,
 //!   `memory`) and services with their own non-HTTP transport (`ftp`, `sftp`)
 //!   ignore the proxy; layering is harmless but has no effect there.
-//! - The layer *replaces* the operator's HTTP client rather than wrapping it,
-//!   so apply it before other layers that customize the client. Layers that
-//!   operate above the HTTP client (retry, logging, metrics) are unaffected.
+//! - The layer *replaces* the HTTP transport rather than wrapping it — a proxy
+//!   decides how connections are made, so there is nothing to forward to. Apply
+//!   it before other layers that customize the transport. Layers that sit above
+//!   the transport (retry, logging, metrics) are unaffected.
 
-// We deliberately return `opendal::Result` to stay consistent with OpenDAL's
-// own API surface; its `Error` is a large enum, which trips this lint.
+// We deliberately return `opendal_core::Result` to stay consistent with
+// OpenDAL's own API surface; its `Error` is a large enum, which trips this lint.
 #![allow(clippy::result_large_err)]
 
 use std::time::Duration;
 
-use opendal::layers::HttpClientLayer;
-use opendal::raw::Access;
-use opendal::raw::HttpClient;
-use opendal::raw::Layer;
-use opendal::Error;
-use opendal::ErrorKind;
-use opendal::Result;
+use opendal_core::raw::Layer;
+use opendal_core::raw::Servicer;
+use opendal_core::Error;
+use opendal_core::ErrorKind;
+use opendal_core::HttpTransporter;
+use opendal_core::OperationContext;
+use opendal_core::Result;
+use opendal_http_transport_reqwest::ReqwestTransport;
 
 /// The proxy protocol, used to derive a URL scheme from a bare `host:port`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,7 +153,7 @@ impl ProxyConfig {
                     ErrorKind::ConfigInvalid,
                     "unsupported proxy scheme, expected http, https, socks5 or socks5h",
                 )
-                .with_context("scheme", scheme.to_string()))
+                .with_context("scheme", scheme.to_string()));
             }
         };
 
@@ -254,21 +258,25 @@ impl ProxyConfig {
         Ok(builder)
     }
 
-    /// Build an OpenDAL [`HttpClient`] whose traffic is routed through this proxy.
-    ///
-    /// Prefer [`build_layer`](Self::build_layer); this is the escape hatch for
-    /// composing the client with other OpenDAL machinery yourself.
-    pub fn build_client(&self) -> Result<HttpClient> {
-        let client = self
-            .apply(reqwest::Client::builder())?
+    /// Build a [`reqwest::Client`] that dials through this proxy.
+    pub fn build_client(&self) -> Result<reqwest::Client> {
+        self.apply(reqwest::Client::builder())?
             .build()
             .map_err(|err| {
                 Error::new(ErrorKind::Unexpected, "failed to build proxy http client")
                     .set_source(err)
-            })?;
-        // `reqwest::Client` implements `HttpFetch`, so this is the supported
-        // path; `HttpClient::build` is deprecated since 0.55.
-        Ok(HttpClient::with(client))
+            })
+    }
+
+    /// Build the [`HttpTransporter`] described by this config.
+    ///
+    /// Use this to install the proxy on an
+    /// [`OperationContext`] directly; [`build_layer`](Self::build_layer) is the
+    /// more convenient path.
+    pub fn build_transport(&self) -> Result<HttpTransporter> {
+        Ok(HttpTransporter::new(ReqwestTransport::new(
+            self.build_client()?,
+        )))
     }
 
     /// Build the [`ProxyLayer`] described by this config.
@@ -276,7 +284,7 @@ impl ProxyConfig {
     /// Fails if the proxy address is malformed or the HTTP client cannot be
     /// built, so applying the returned layer is infallible.
     pub fn build_layer(&self) -> Result<ProxyLayer> {
-        Ok(ProxyLayer::new(self.build_client()?))
+        Ok(ProxyLayer::new(self.build_transport()?))
     }
 }
 
@@ -297,35 +305,25 @@ impl std::fmt::Debug for ProxyConfig {
 /// proxy.
 ///
 /// Build one via [`ProxyConfig::build_layer`].
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ProxyLayer {
-    inner: HttpClientLayer,
+    transport: HttpTransporter,
 }
 
 impl ProxyLayer {
-    /// Wrap an already-built proxy [`HttpClient`] as a layer.
+    /// Wrap an already-built proxy [`HttpTransporter`] as a layer.
     ///
     /// Most callers want [`ProxyConfig::build_layer`] instead.
-    pub fn new(client: HttpClient) -> Self {
-        Self {
-            inner: HttpClientLayer::new(client),
-        }
+    pub fn new(transport: HttpTransporter) -> Self {
+        Self { transport }
     }
 }
 
-impl<A: Access> Layer<A> for ProxyLayer {
-    // Reuse OpenDAL's own pass-through accessor. It is not exported by name,
-    // so we project it through the associated type.
-    type LayeredAccess = <HttpClientLayer as Layer<A>>::LayeredAccess;
-
-    fn layer(&self, inner: A) -> Self::LayeredAccess {
-        self.inner.layer(inner)
-    }
-}
-
-impl std::fmt::Debug for ProxyLayer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProxyLayer").finish_non_exhaustive()
+impl Layer for ProxyLayer {
+    // Only the transport is touched; the operation stack passes through
+    // untouched, and the context's executor is preserved.
+    fn apply_context(&self, _srv: Servicer, inner: OperationContext) -> OperationContext {
+        inner.with_http_transport(self.transport.clone())
     }
 }
 
@@ -439,19 +437,5 @@ mod tests {
             .build_layer()
             .unwrap_err();
         assert!(!format!("{err:?}").contains("topsecret"));
-    }
-
-    /// The layer must satisfy OpenDAL's `Layer` bound and keep the operator
-    /// working end to end. Memory has no HTTP transport, so this asserts the
-    /// layering itself is transparent rather than that traffic is proxied.
-    #[tokio::test]
-    async fn layer_applies_and_is_transparent() {
-        let op = opendal::Operator::new(opendal::services::Memory::default())
-            .unwrap()
-            .layer(ProxyConfig::socks5("127.0.0.1:1080").build_layer().unwrap())
-            .finish();
-
-        op.write("test", "data").await.unwrap();
-        assert_eq!(op.read("test").await.unwrap().to_bytes(), "data");
     }
 }

@@ -87,11 +87,24 @@ async fn dead_address() -> std::net::SocketAddr {
         .unwrap()
 }
 
+/// Builds the operator through the `opendal` facade on purpose: the layer is
+/// written against `opendal-core`, so this also proves the two agree on types.
 fn http_operator(endpoint: std::net::SocketAddr, config: ProxyConfig) -> Operator {
     Operator::new(services::Http::default().endpoint(&format!("http://{endpoint}")))
         .unwrap()
         .layer(config.build_layer().unwrap())
-        .finish()
+}
+
+/// Memory has no HTTP transport, so this asserts the layering itself is
+/// transparent rather than that traffic is proxied.
+#[tokio::test]
+async fn layering_a_transport_less_service_is_harmless() {
+    let op = Operator::new(services::Memory::default())
+        .unwrap()
+        .layer(ProxyConfig::socks5("127.0.0.1:1080").build_layer().unwrap());
+
+    op.write("test", "data").await.unwrap();
+    assert_eq!(op.read("test").await.unwrap().to_bytes(), "data");
 }
 
 // ---------------------------------------------------------------------------
