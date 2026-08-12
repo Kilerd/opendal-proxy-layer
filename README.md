@@ -1,12 +1,14 @@
 # opendal-socks5-layer
 
-一个 [OpenDAL](https://opendal.apache.org) layer，把存储流量路由through SOCKS5 代理。
+[![CI](https://github.com/Kilerd/opendal-socks5-layer/actions/workflows/ci.yml/badge.svg)](https://github.com/Kilerd/opendal-socks5-layer/actions/workflows/ci.yml)
 
-基于 OpenDAL 0.55 的 `HttpClientLayer` 机制实现：layer 会把 operator 的 HTTP client
-替换为一个走 SOCKS5 代理的 client，因此所有基于 HTTP 的 service（S3、OSS、COS、GCS、
-WebDAV、OneDrive、Dropbox……）都会经代理访问。
+An [OpenDAL](https://opendal.apache.org) layer that routes storage traffic through a SOCKS5 proxy.
 
-## 用法
+It is built on OpenDAL 0.55's `HttpClientLayer` mechanism: the layer replaces the operator's HTTP
+client with one that dials through a SOCKS5 proxy, so every HTTP-based service (S3, OSS, COS, GCS,
+WebDAV, OneDrive, Dropbox, ...) reaches its endpoint through the proxy.
+
+## Usage
 
 ```rust
 use opendal::services;
@@ -16,55 +18,60 @@ use opendal_socks5_layer::Socks5Config;
 let op = Operator::new(services::S3::default().bucket("my-bucket"))?
     .layer(
         Socks5Config::new("127.0.0.1:1080")
-            .with_auth("user", "secret") // 可选：代理用户名 / 密码
+            .with_auth("user", "secret") // optional proxy credentials
             .build_layer()?,
     )
     .finish();
-# Ok::<(), opendal::Error>(())
 ```
 
-`Socks5Layer` 是 `Clone` 的，一个 layer 值可以复用到多个 operator 上。
+`Socks5Layer` is `Clone`, so a single layer value can be reused across multiple operators.
 
-## 配置项
+## Configuration
 
-| 方法 | 说明 |
+| Method | Description |
 | --- | --- |
-| `new(address)` | `host:port`，或完整的 `socks5://` / `socks5h://` URL（URL 里的 scheme 优先） |
-| `with_auth(user, pass)` | 代理的用户名 / 密码认证 |
-| `remote_dns(bool)` | `true`（默认）= `socks5h`，由代理解析 DNS；`false` = `socks5`，本地解析 |
-| `connect_timeout(d)` | 连接代理的超时 |
-| `timeout(d)` | 整体请求超时 |
+| `new(address)` | `host:port`, or a full `socks5://` / `socks5h://` URL (a scheme in the URL wins) |
+| `with_auth(user, pass)` | Username/password authentication for the proxy |
+| `remote_dns(bool)` | `true` (default) uses `socks5h`, letting the proxy resolve DNS; `false` uses `socks5` and resolves locally |
+| `connect_timeout(d)` | Timeout for establishing the connection to the proxy |
+| `timeout(d)` | Overall per-request timeout |
 
-`build_client()` 返回底层的 `opendal::raw::HttpClient`，`apply(reqwest::ClientBuilder)`
-则暴露 reqwest 层的 seam，便于和自定义根证书、连接池调优等组合。
+`build_client()` returns the underlying `opendal::raw::HttpClient`, and `apply(reqwest::ClientBuilder)`
+exposes the reqwest-level seam for composing the proxy with custom root certificates, connection pool
+tuning, and so on.
 
-## 注意事项
+## Notes
 
-- 只影响基于 HTTP 的 service。无传输层的 service（`fs`、`memory`）以及自带非 HTTP 传输的
-  service（`ftp`、`sftp`）不受影响——套上 layer 无害，但也不起作用。
-- 该 layer 是**替换**而非包装 operator 的 HTTP client，所以应在其它定制 client 的 layer
-  之前应用。工作在 HTTP client 之上的 layer（retry、logging、metrics）不受影响。
+- Only HTTP-based services are affected. Services without a transport (`fs`, `memory`) and services
+  with their own non-HTTP transport (`ftp`, `sftp`) are unaffected — applying the layer is harmless
+  there, but it does nothing.
+- The layer *replaces* the operator's HTTP client rather than wrapping it, so apply it before other
+  layers that customize the client. Layers that sit above the HTTP client (retry, logging, metrics)
+  are unaffected.
 
-## Feature / TLS
+## Features and TLS
 
-reqwest 的 TLS 后端必须和 OpenDAL 编译时选用的一致，Cargo 才能收敛成同一个 reqwest：
+The reqwest TLS backend must match the one OpenDAL is compiled with, so that Cargo unifies both to a
+single reqwest:
 
-- `rustls-tls`（默认）—— 对应 OpenDAL 默认的 `reqwest/rustls-tls`。
-- `native-tls` —— 若 OpenDAL 用 native-tls，则 `default-features = false` 后启用它。
+- `rustls-tls` (default) — matches OpenDAL's default `reqwest/rustls-tls`.
+- `native-tls` — enable it with `default-features = false` if OpenDAL uses native-tls.
 
-## 版本
+## Versions
 
-针对 `opendal = 0.55`（MSRV 1.85）。`HttpClientLayer` 自 OpenDAL 0.54 起为官方推荐方式，
-替代了已废弃的 `Operator::update_http_client`。
+Targets `opendal = 0.55` (MSRV 1.85). `HttpClientLayer` has been the officially recommended mechanism
+since OpenDAL 0.54, replacing the deprecated `Operator::update_http_client`.
 
-## 测试
+## Testing
 
 ```bash
 cargo test
 ```
 
-集成测试 `tests/socks5_e2e.rs` 会启动一个最小 SOCKS5 服务端和靶 HTTP 服务，验证流量确实
-经过代理、认证握手正确，并断言代理不可达时请求失败（即不存在静默直连回退）。
+The integration test `tests/socks5_e2e.rs` starts a minimal SOCKS5 server and an origin HTTP server,
+verifies that traffic really goes through the proxy and that authentication is negotiated correctly,
+and asserts that an unreachable proxy makes the request fail — that is, there is no silent fallback
+to a direct connection.
 
 ## License
 
