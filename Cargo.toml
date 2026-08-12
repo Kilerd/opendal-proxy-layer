@@ -1,0 +1,40 @@
+[package]
+name = "opendal-socks5-layer"
+version = "0.1.0"
+edition = "2021"
+# MSRV-aware dependency resolution, so a 1.85 toolchain picks dependency
+# versions that still support it.
+resolver = "3"
+# Matches OpenDAL 0.55's own MSRV.
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "An OpenDAL layer that routes storage traffic through a SOCKS5 proxy."
+repository = "https://github.com/kilerd/opendal-socks5-layer"
+readme = "README.md"
+keywords = ["opendal", "socks5", "proxy", "storage"]
+categories = ["network-programming"]
+
+[features]
+default = ["rustls-tls"]
+# TLS backend for the reqwest client. Pick exactly one; it must match the
+# backend OpenDAL is compiled with so Cargo unifies to a single reqwest.
+rustls-tls = ["reqwest/rustls-tls"]
+native-tls = ["reqwest/native-tls"]
+
+[dependencies]
+# `layers::HttpClientLayer` and `raw::HttpClient` are always available; no
+# service features are required here. Downstream enables the services and TLS
+# backend it needs, and Cargo unifies them with ours.
+opendal = { version = "0.55", default-features = false, features = ["executors-tokio"] }
+reqwest = { version = "0.12.24", default-features = false, features = ["socks"] }
+
+[dev-dependencies]
+# `services-s3` is only needed so the doc example is actually compiled;
+# `services-http` backs the end-to-end proxy test.
+opendal = { version = "0.55", default-features = false, features = [
+    "executors-tokio",
+    "services-memory",
+    "services-s3",
+    "services-http",
+] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
