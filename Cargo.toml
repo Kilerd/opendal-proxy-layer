@@ -5,7 +5,7 @@ edition = "2021"
 # MSRV-aware dependency resolution, so the declared rust-version is honoured
 # when picking dependency versions.
 resolver = "3"
-# Matches opendal-core 0.58's own MSRV.
+# Matches opendal-core 0.59's own MSRV.
 rust-version = "1.91"
 license = "Apache-2.0"
 description = "An OpenDAL layer that routes storage traffic through an HTTP or SOCKS5 proxy."
@@ -25,17 +25,16 @@ native-tls = ["reqwest/native-tls", "opendal-http-transport-reqwest/native-tls"]
 # Depend on the core crate rather than the `opendal` facade: a layer needs none
 # of the services, and the facade re-exports core, so the types are identical
 # for downstream users of either crate.
-opendal-core = { version = "0.58", default-features = false }
+opendal-core = { version = "0.59", default-features = false }
 # Reuse OpenDAL's own reqwest transport instead of reimplementing `HttpTransport`.
-opendal-http-transport-reqwest = { version = "0.58", default-features = false }
+opendal-http-transport-reqwest = { version = "0.59", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["socks"] }
 
 [dev-dependencies]
 # Tests drive the `opendal` facade on purpose: it proves a layer built against
 # opendal-core is accepted by an Operator from the facade.
-opendal = { version = "0.58", default-features = false, features = [
+opendal = { version = "0.59", default-features = false, features = [
     "executors-tokio",
-    "http-transport-reqwest",
     "services-memory",
     "services-s3",
     "services-http",
@@ -43,3 +42,7 @@ opendal = { version = "0.58", default-features = false, features = [
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 # Used only to assert the Proxy-Authorization header an HTTP proxy receives.
 base64 = "0.22"
+# Generates ephemeral CA and server certificates at test time for HTTPS origin tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+# Serves TLS on the in-process HTTPS origin in integration tests (reuses aws-lc-rs from reqwest).
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }

@@ -2,8 +2,9 @@
 //! through an HTTP or SOCKS5 proxy.
 //!
 //! [`ProxyLayer`] replaces the operator's HTTP transport with one that dials
-//! through a proxy, so every HTTP-based service (S3, OSS, COS, GCS, WebDAV,
-//! OneDrive, Dropbox, ...) reaches its endpoint through it.
+//! through a proxy, so HTTP-based services (S3, OSS, COS, GCS, WebDAV,
+//! OneDrive, Dropbox, ...) route their OpenDAL HTTP transport traffic through
+//! it.
 //!
 //! This crate depends on `opendal-core` rather than the `opendal` facade: a
 //! layer needs none of the services. The facade re-exports core, so the layer
@@ -11,12 +12,19 @@
 //!
 //! # Example
 //!
+//! With the `services-s3` feature enabled on `opendal`:
+//!
 //! ```no_run
 //! use opendal::services;
 //! use opendal::Operator;
 //! use opendal_proxy_layer::ProxyConfig;
 //!
-//! let op = Operator::new(services::S3::default().bucket("my-bucket"))?.layer(
+//! let op = Operator::new(
+//!     services::S3::default()
+//!         .bucket("my-bucket")
+//!         .region("us-east-1"),
+//! )?
+//! .layer(
 //!     ProxyConfig::socks5("127.0.0.1:1080")
 //!         .with_auth("user", "secret") // optional proxy credentials
 //!         .build_layer()?,
@@ -40,10 +48,20 @@
 //! - Only HTTP-based services are affected. Transport-less services (`fs`,
 //!   `memory`) and services with their own non-HTTP transport (`ftp`, `sftp`)
 //!   ignore the proxy; layering is harmless but has no effect there.
+//! - Requests that do not use the operator's `HttpTransporter` bypass this
+//!   layer. In OpenDAL 0.59, that includes `S3::detect_region` and S3 STS
+//!   assume-role credential exchange when `role_arn` is configured (both use
+//!   the process-wide default `HttpTransporter`), as well as Hugging Face
+//!   (`hf`) uploads and downloads in the default `xet` mode (which use the XET
+//!   client's own HTTP stack; setting `download_mode("http")` or a non-empty
+//!   `HF_HUB_DISABLE_XET` routes downloads through the proxy).
 //! - The layer *replaces* the HTTP transport rather than wrapping it — a proxy
-//!   decides how connections are made, so there is nothing to forward to. Apply
-//!   it before other layers that customize the transport. Layers that sit above
-//!   the transport (retry, logging, metrics) are unaffected.
+//!   decides how connections are made, so there is nothing to forward to.
+//!   Layers that wrap the HTTP transport — including metrics layers,
+//!   `ConcurrentLimitLayer`, `TracingLayer`, and `HotpathLayer` — must be
+//!   applied *after* [`ProxyLayer`], or it will overwrite their transport
+//!   wrapper. Layers that only sit above the transport (`RetryLayer`,
+//!   `LoggingLayer`) are unaffected.
 
 // We deliberately return `opendal_core::Result` to stay consistent with
 // OpenDAL's own API surface; its `Error` is a large enum, which trips this lint.
