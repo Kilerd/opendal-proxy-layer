@@ -35,6 +35,7 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+#[cfg(not(target_os = "macos"))]
 use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -46,9 +47,11 @@ const ORIGIN_BODY: &str = "hello from origin";
 
 struct DeadAddress {
     addr: SocketAddr,
+    #[cfg(not(target_os = "macos"))]
     _socket: TcpSocket,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn dead_address() -> DeadAddress {
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -57,6 +60,23 @@ fn dead_address() -> DeadAddress {
         addr,
         _socket: socket,
     }
+}
+
+/// On macOS/XNU, a bound-but-not-listening TCP socket silently drops SYNs
+/// (75s ETIMEDOUT) instead of replying with RST. Pick a low non-ephemeral port
+/// (never allocated by parallel `bind("127.0.0.1:0")` listeners) that refuses
+/// connections immediately.
+#[cfg(target_os = "macos")]
+fn dead_address() -> DeadAddress {
+    for port in 1u16..=64 {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Err(err) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+            if err.kind() == std::io::ErrorKind::ConnectionRefused {
+                return DeadAddress { addr };
+            }
+        }
+    }
+    panic!("could not find a refused low localhost port on macOS");
 }
 
 struct OriginHandle {

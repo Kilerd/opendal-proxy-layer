@@ -126,6 +126,7 @@ pub(crate) fn classify_reqwest_error(
     }
 
     let mut cur = req_err.source();
+    let mut has_tcp_connect_error = false;
     while let Some(err) = cur {
         let msg = err.to_string();
         if let Some(rest) = msg.strip_prefix("tunnel error: ") {
@@ -134,7 +135,18 @@ pub(crate) fn classify_reqwest_error(
         if let Some(rest) = msg.strip_prefix("SOCKS error: ") {
             return classify_socks_message(rest);
         }
+        if msg == "tcp connect error" {
+            has_tcp_connect_error = true;
+        }
         cur = err.source();
+    }
+
+    // An OS-level TCP timeout (`tcp connect error` -> `ETIMEDOUT`) while
+    // dialing an HTTP/HTTPS proxy for a plaintext `http://` target is
+    // unambiguously a failure to reach the proxy, matching `ConnectFailed` and
+    // `SocksError::Inner`.
+    if is_http_proxy && target_is_plaintext_http && has_tcp_connect_error {
+        return Some(ProxyErrorKind::Unreachable);
     }
 
     if req_err.is_timeout() {

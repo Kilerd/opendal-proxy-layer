@@ -31,6 +31,7 @@ use rcgen::SanType;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+#[cfg(not(target_os = "macos"))]
 use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -205,15 +206,17 @@ async fn spawn_https_origin() -> (OriginHandle, String) {
     (OriginHandle { addr, connections }, tls.ca_pem)
 }
 
-/// A bound-but-not-listening TCP socket that holds an ephemeral port reserved
-/// for the lifetime of a negative test so parallel tests cannot reuse it.
+/// A reserved unreachable localhost address that cannot be stolen by parallel
+/// tests calling `bind("127.0.0.1:0")`.
 struct DeadAddress {
     addr: std::net::SocketAddr,
+    #[cfg(not(target_os = "macos"))]
     _socket: TcpSocket,
 }
 
 /// Reserve a localhost port without calling `listen`, so connection attempts
 /// are refused while no parallel test can claim the same port.
+#[cfg(not(target_os = "macos"))]
 fn dead_address() -> DeadAddress {
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -222,6 +225,21 @@ fn dead_address() -> DeadAddress {
         addr,
         _socket: socket,
     }
+}
+
+/// On macOS/XNU, a bound-but-not-listening TCP socket drops SYNs instead of
+/// sending RST. Pick a low non-ephemeral port that refuses immediately.
+#[cfg(target_os = "macos")]
+fn dead_address() -> DeadAddress {
+    for port in 1u16..=64 {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if let Err(err) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+            if err.kind() == std::io::ErrorKind::ConnectionRefused {
+                return DeadAddress { addr };
+            }
+        }
+    }
+    panic!("could not find a refused low localhost port on macOS");
 }
 
 /// Builds the operator through the `opendal` facade on purpose: the layer is

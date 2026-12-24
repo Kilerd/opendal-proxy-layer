@@ -18,6 +18,7 @@ use opendal_proxy_layer::ProxyLayer;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+#[cfg(not(target_os = "macos"))]
 use tokio::net::TcpSocket;
 
 const ORIGIN_BODY: &str = "hello direct";
@@ -66,9 +67,11 @@ impl Drop for EnvGuard {
 
 struct DeadAddress {
     addr: SocketAddr,
+    #[cfg(not(target_os = "macos"))]
     _socket: TcpSocket,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn dead_address() -> DeadAddress {
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -77,6 +80,21 @@ fn dead_address() -> DeadAddress {
         addr,
         _socket: socket,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn dead_address() -> DeadAddress {
+    for port in 1u16..=64 {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Err(err) =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50))
+        {
+            if err.kind() == std::io::ErrorKind::ConnectionRefused {
+                return DeadAddress { addr };
+            }
+        }
+    }
+    panic!("could not find a refused low localhost port on macOS");
 }
 
 async fn spawn_origin() -> (SocketAddr, Arc<AtomicUsize>) {
