@@ -3,6 +3,23 @@ use std::fmt;
 
 use opendal_core::Error;
 
+/// Distinguishes proxy transport protocols for connect-phase error analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProxySchemeKind {
+    /// Plaintext `http://` proxy (never speaks TLS on the client-to-proxy hop).
+    PlainHttp,
+    /// TLS-wrapped `https://` proxy (speaks TLS on the client-to-proxy hop).
+    Https,
+    /// `socks5://` or `socks5h://` proxy.
+    Socks,
+}
+
+impl ProxySchemeKind {
+    pub(crate) fn is_http_proxy(self) -> bool {
+        matches!(self, Self::PlainHttp | Self::Https)
+    }
+}
+
 /// Classification of a proxy-related failure attached to an [`opendal_core::Error`].
 ///
 /// Use [`proxy_error`] to inspect whether an OpenDAL operation failed because
@@ -57,9 +74,9 @@ impl fmt::Display for ProxyErrorKind {
 /// Typed source error attached to an [`opendal_core::Error`] when a request
 /// fails due to the configured proxy.
 ///
-/// Retrieve it from an OpenDAL error via [`proxy_error`]. Its [`Display`] and
-/// [`Debug`] output never include proxy credentials, and [`StdError::source`]
-/// preserves the underlying error chain.
+/// Retrieve it from an OpenDAL error via [`proxy_error`]. Its [`fmt::Display`]
+/// and [`fmt::Debug`] output never include proxy credentials, and
+/// [`StdError::source`] preserves the underlying error chain.
 #[derive(Debug)]
 pub struct ProxyError {
     kind: ProxyErrorKind,
@@ -118,7 +135,7 @@ pub fn proxy_error(err: &Error) -> Option<&ProxyError> {
 /// unrecognized message returns `None` rather than guessing.
 pub(crate) fn classify_reqwest_error(
     req_err: &reqwest::Error,
-    is_http_proxy: bool,
+    proxy_kind: ProxySchemeKind,
     target_is_plaintext_http: bool,
 ) -> Option<ProxyErrorKind> {
     if !req_err.is_connect() {
@@ -126,7 +143,7 @@ pub(crate) fn classify_reqwest_error(
     }
 
     let mut cur = req_err.source();
-    let mut has_tcp_connect_error = false;
+    let mut has_http_connect_error = false;
     while let Some(err) = cur {
         let msg = err.to_string();
         if let Some(rest) = msg.strip_prefix("tunnel error: ") {
@@ -135,17 +152,20 @@ pub(crate) fn classify_reqwest_error(
         if let Some(rest) = msg.strip_prefix("SOCKS error: ") {
             return classify_socks_message(rest);
         }
-        if msg == "tcp connect error" {
-            has_tcp_connect_error = true;
+        if is_hyper_http_connect_error(&msg) {
+            has_http_connect_error = true;
         }
         cur = err.source();
     }
 
-    // An OS-level TCP timeout (`tcp connect error` -> `ETIMEDOUT`) while
-    // dialing an HTTP/HTTPS proxy for a plaintext `http://` target is
-    // unambiguously a failure to reach the proxy, matching `ConnectFailed` and
-    // `SocksError::Inner`.
-    if is_http_proxy && target_is_plaintext_http && has_tcp_connect_error {
+    // An OS-level TCP or DNS error (`ConnectError` / `DnsError`) while dialing
+    // an HTTP/HTTPS proxy for a plaintext `http://` target is unambiguously a
+    // failure to reach the proxy (including OS `ETIMEDOUT`), matching
+    // `TunnelError::ConnectFailed` and `SocksError::Inner`.
+    if proxy_kind.is_http_proxy()
+        && target_is_plaintext_http
+        && (has_http_connect_error || req_err.is_dns())
+    {
         return Some(ProxyErrorKind::Unreachable);
     }
 
@@ -153,14 +173,29 @@ pub(crate) fn classify_reqwest_error(
         return Some(ProxyErrorKind::TimedOut);
     }
 
-    // For plaintext `http://` targets over an HTTP/HTTPS proxy, reqwest's
-    // connect phase only dials the proxy itself (`connect_with_maybe_proxy`
-    // with `proxy_dst`), never the origin.
-    if is_http_proxy && target_is_plaintext_http {
+    // An `https://` proxy also performs a TLS handshake on the client-to-proxy
+    // hop for plaintext `http://` targets (no `TunnelError` wrapper). A plain
+    // `http://` proxy never speaks TLS to the proxy, so any remaining connect
+    // error (e.g. origin TLS failure after an `http://` -> `https://` redirect)
+    // is NOT a proxy error.
+    if proxy_kind == ProxySchemeKind::Https && target_is_plaintext_http {
         return Some(ProxyErrorKind::Unreachable);
     }
 
     None
+}
+
+fn is_hyper_http_connect_error(msg: &str) -> bool {
+    matches!(
+        msg,
+        "tcp connect error"
+            | "dns error"
+            | "tcp open error"
+            | "tcp bind local error"
+            | "tcp bind interface error"
+            | "tcp set_nonblocking error"
+            | "tcp set_mark error"
+    )
 }
 
 fn classify_tunnel_message(rest: &str) -> Option<ProxyErrorKind> {

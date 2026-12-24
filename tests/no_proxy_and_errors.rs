@@ -35,8 +35,6 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-#[cfg(not(target_os = "macos"))]
-use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
@@ -47,36 +45,22 @@ const ORIGIN_BODY: &str = "hello from origin";
 
 struct DeadAddress {
     addr: SocketAddr,
-    #[cfg(not(target_os = "macos"))]
-    _socket: TcpSocket,
+    _client: TcpStream,
+    _server: TcpStream,
 }
 
-#[cfg(not(target_os = "macos"))]
-fn dead_address() -> DeadAddress {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = socket.local_addr().unwrap();
+async fn dead_address() -> DeadAddress {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(server_addr), listener.accept());
+    let client = client.unwrap();
+    let (server, _) = server.unwrap();
+    let addr = client.local_addr().unwrap();
     DeadAddress {
         addr,
-        _socket: socket,
+        _client: client,
+        _server: server,
     }
-}
-
-/// On macOS/XNU, a bound-but-not-listening TCP socket silently drops SYNs
-/// (75s ETIMEDOUT) instead of replying with RST. Pick a low non-ephemeral port
-/// (never allocated by parallel `bind("127.0.0.1:0")` listeners) that refuses
-/// connections immediately.
-#[cfg(target_os = "macos")]
-fn dead_address() -> DeadAddress {
-    for port in 1u16..=64 {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        if let Err(err) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
-            if err.kind() == std::io::ErrorKind::ConnectionRefused {
-                return DeadAddress { addr };
-            }
-        }
-    }
-    panic!("could not find a refused low localhost port on macOS");
 }
 
 struct OriginHandle {
@@ -552,7 +536,7 @@ fn assert_no_password_leak(
 #[tokio::test]
 async fn no_proxy_bypasses_matching_ip_cidr_and_domain_rules() {
     let origin = spawn_http_origin(OriginBehavior::Ok).await;
-    let dead = dead_address();
+    let dead = dead_address().await;
 
     // Matching IP, CIDR, and all-IP CIDR bypass the dead proxy.
     for rule in ["127.0.0.1", "127.0.0.0/8", "0.0.0.0/0, ::/0"] {
@@ -643,7 +627,7 @@ async fn no_proxy_empirical_unsupported_and_wildcard_ip_behavior() {
 async fn classifies_unreachable_proxies_as_unreachable_and_temporary() {
     let http_origin = spawn_http_origin(OriginBehavior::Ok).await;
     let (https_origin, ca_pem) = spawn_https_origin(OriginBehavior::Ok).await;
-    let dead = dead_address();
+    let dead = dead_address().await;
 
     // Dead HTTP proxy -> HTTP & HTTPS targets.
     let http_cfg = ProxyConfig::http(dead.addr.to_string());
@@ -1018,7 +1002,7 @@ async fn does_not_misclassify_origin_http_status_errors_or_407_outside_http_prox
     );
 
     // Origin 407 and dead origin bypassed by `no_proxy` -> NOT tagged.
-    let dead_proxy = dead_address();
+    let dead_proxy = dead_address().await;
     let bypassed_cfg = ProxyConfig::http(dead_proxy.addr.to_string()).no_proxy("127.0.0.1");
     let (op, _) = op_for(&format!("http://{}", origin_407.addr), &bypassed_cfg, None);
     let err = op.read("/file").await.unwrap_err();
@@ -1027,7 +1011,7 @@ async fn does_not_misclassify_origin_http_status_errors_or_407_outside_http_prox
         "origin HTTP 407 on bypassed host must not be tagged"
     );
 
-    let dead_origin = dead_address();
+    let dead_origin = dead_address().await;
     let (op, _) = op_for(&format!("http://{}", dead_origin.addr), &bypassed_cfg, None);
     let err = op.read("/file").await.unwrap_err();
     assert!(
@@ -1082,4 +1066,443 @@ async fn does_not_misclassify_mid_transfer_disconnect_or_post_connect_timeout() 
         proxy_error(&err).is_none(),
         "local DNS failure for origin under socks5:// must not be tagged: {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M3: Invalid / unsupported proxy URLs never fall back to direct
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rejects_invalid_and_unsupported_proxy_urls_without_silent_direct_fallback() {
+    // `socks://` is rejected with a hint to use `socks5h://`.
+    let err = ProxyConfig::from_url("socks://127.0.0.1:1").unwrap_err();
+    assert_eq!(err.kind(), opendal::ErrorKind::ConfigInvalid);
+    assert!(format!("{err}").contains("socks5h"));
+
+    // All constructors and build entry points reject bad schemes and URLs that
+    // `hyper-util`'s `Matcher` would silently drop.
+    let invalid_configs = [
+        ProxyConfig::from_url("socks5h://bücher.example:1080").unwrap(),
+        ProxyConfig::from_url("socks5h://a%20b:1080").unwrap(),
+        ProxyConfig::http("socks://127.0.0.1:1"),
+        ProxyConfig::http("ftp://127.0.0.1:1"),
+        ProxyConfig::https("ftp://127.0.0.1:1"),
+        ProxyConfig::socks5("foo://127.0.0.1:1"),
+    ];
+
+    for cfg in &invalid_configs {
+        assert_eq!(
+            cfg.build_layer().unwrap_err().kind(),
+            opendal::ErrorKind::ConfigInvalid,
+            "build_layer must reject {cfg:?}"
+        );
+        assert_eq!(
+            cfg.build_transport().unwrap_err().kind(),
+            opendal::ErrorKind::ConfigInvalid,
+            "build_transport must reject {cfg:?}"
+        );
+        assert_eq!(
+            cfg.build_client().unwrap_err().kind(),
+            opendal::ErrorKind::ConfigInvalid,
+            "build_client must reject {cfg:?}"
+        );
+        assert_eq!(
+            cfg.apply(reqwest::Client::builder()).unwrap_err().kind(),
+            opendal::ErrorKind::ConfigInvalid,
+            "apply must reject {cfg:?}"
+        );
+    }
+
+    // Credentials embedded in a rejected proxy URL must never leak.
+    let secret = "super-secret-bad-proxy-pass";
+    let bad_auth_cfg =
+        ProxyConfig::from_url(format!("socks5h://user:{secret}@a%20b:1080")).unwrap();
+    let err = bad_auth_cfg.build_layer().unwrap_err();
+    assert_eq!(err.kind(), opendal::ErrorKind::ConfigInvalid);
+    assert!(!format!("{err}").contains(secret));
+    assert!(!format!("{err:?}").contains(secret));
+}
+
+// ---------------------------------------------------------------------------
+// LOW 1: Pre-existing proxies on ClientBuilder are replaced
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn builder_preconfigured_proxy_is_replaced_by_proxy_config() {
+    let origin = spawn_http_origin(OriginBehavior::Ok).await;
+    let decoy_proxy = spawn_http_proxy(HttpProxyMode::Allow).await;
+    let real_proxy = spawn_http_proxy(HttpProxyMode::Allow).await;
+
+    let builder = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{}", decoy_proxy.addr)).unwrap());
+    let layer = ProxyConfig::http(real_proxy.addr.to_string())
+        .build_layer_with(builder)
+        .unwrap();
+
+    let op = Operator::new(services::Http::default().endpoint(&format!("http://{}", origin.addr)))
+        .unwrap()
+        .layer(layer);
+
+    assert_eq!(op.read("/file").await.unwrap().to_bytes(), ORIGIN_BODY);
+    assert_eq!(real_proxy.served.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        decoy_proxy.served.load(Ordering::SeqCst),
+        0,
+        "pre-existing proxy on ClientBuilder must be replaced"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M1: Scheme-changing redirects (`http->https`, `https->http`)
+// ---------------------------------------------------------------------------
+
+async fn spawn_http_redirect_origin(location: String) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let location = location.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_https_redirect_origin(location: String) -> (SocketAddr, String) {
+    let tls = generate_test_tls();
+    let acceptor = TlsAcceptor::from(tls.server_config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            let location = location.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = tls_stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = tls_stream.write_all(resp.as_bytes()).await;
+                let _ = tls_stream.flush().await;
+                let _ = tls_stream.shutdown().await;
+            });
+        }
+    });
+    (addr, tls.ca_pem)
+}
+
+/// Spawn an HTTP proxy that allows HTTPS CONNECT tunnels without auth, but
+/// demands proxy auth (407) on plaintext HTTP requests.
+async fn spawn_http_proxy_auth_on_plaintext_only() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if client.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head);
+                let first = head.split("\r\n").next().unwrap_or_default();
+                let mut parts = first.split(' ');
+                let method = parts.next().unwrap_or_default();
+                let target = parts.next().unwrap_or_default();
+                if method == "CONNECT" {
+                    let Ok(mut upstream) = TcpStream::connect(target).await else {
+                        return;
+                    };
+                    let _ = client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = client.flush().await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                } else {
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                              Proxy-Authenticate: Basic realm=\"test\"\r\n\
+                              Content-Length: 0\r\n\
+                              Connection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = client.flush().await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn handles_scheme_changing_redirects_accurately() {
+    let http_proxy = spawn_http_proxy(HttpProxyMode::Allow).await;
+
+    // 1. `http://` -> `302` -> `https://` with untrusted origin cert -> NOT tagged.
+    let (untrusted_https_origin, _untrusted_ca) = spawn_https_origin(OriginBehavior::Ok).await;
+    let redirector =
+        spawn_http_redirect_origin(format!("https://{}/file", untrusted_https_origin.addr)).await;
+    let cfg = ProxyConfig::http(http_proxy.addr.to_string());
+    let (op, _) = op_for(&format!("http://{redirector}"), &cfg, None);
+    let err = op.read("/file").await.unwrap_err();
+    assert!(
+        proxy_error(&err).is_none(),
+        "http->https origin TLS error over plain http proxy must not be tagged: {err:?}"
+    );
+
+    // 2. `http://` -> `302` -> `https://` where HTTPS origin returns 407 -> NOT tagged.
+    let (https_origin_407, ca_pem) =
+        spawn_https_origin(OriginBehavior::Status(407, "Proxy Authentication Required")).await;
+    let redirector =
+        spawn_http_redirect_origin(format!("https://{}/file", https_origin_407.addr)).await;
+    let (op, _) = op_for(&format!("http://{redirector}"), &cfg, Some(&ca_pem));
+    let err = op.read("/file").await.unwrap_err();
+    assert!(
+        proxy_error(&err).is_none(),
+        "http->https origin 407 must not be tagged: {err:?}"
+    );
+
+    // 3. `https://` -> `302` -> `http://` where HTTP proxy returns 407 -> AuthFailed (permanent).
+    let plain_origin = spawn_http_origin(OriginBehavior::Ok).await;
+    let (https_redirector, redirector_ca) =
+        spawn_https_redirect_origin(format!("http://{}/file", plain_origin.addr)).await;
+    let selective_proxy = spawn_http_proxy_auth_on_plaintext_only().await;
+    let selective_cfg = ProxyConfig::http(selective_proxy.to_string());
+    let (op, _) = op_for(
+        &format!("https://{https_redirector}"),
+        &selective_cfg,
+        Some(&redirector_ca),
+    );
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::AuthFailed),
+        "https->http proxy 407 must be tagged AuthFailed: {err:?}"
+    );
+    assert!(err.is_permanent());
+}
+
+// ---------------------------------------------------------------------------
+// LOW 2: Non-canonical IPv4 normalization matches reqwest
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn no_proxy_normalizes_non_canonical_ipv4_addresses() {
+    let origin = spawn_http_origin(OriginBehavior::Ok).await;
+    let dead_proxy = dead_address().await;
+    let dead_origin = dead_address().await;
+    let cfg = ProxyConfig::http(dead_proxy.addr.to_string()).no_proxy("127.0.0.1");
+
+    for host in ["127.1", "0x7f000001", "2130706433", "127.0.0.1."] {
+        // Live origin via non-canonical IPv4 bypasses the dead proxy.
+        let (op, _) = op_for(&format!("http://{host}:{}", origin.addr.port()), &cfg, None);
+        assert_eq!(
+            op.read("/file").await.unwrap().to_bytes(),
+            ORIGIN_BODY,
+            "non-canonical IPv4 {host} should bypass proxy"
+        );
+
+        // Dead origin via non-canonical IPv4 must NOT be misclassified as proxy error.
+        let (op, _) = op_for(
+            &format!("http://{host}:{}", dead_origin.addr.port()),
+            &cfg,
+            None,
+        );
+        let err = op.read("/file").await.unwrap_err();
+        assert!(
+            proxy_error(&err).is_none(),
+            "dead bypassed origin {host} must not be tagged as proxy error: {err:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LOW 5: Wrapped errors carry sanitized URL (no query/userinfo)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wrapped_errors_include_sanitized_url_without_query_or_credentials() {
+    let dead_proxy = dead_address().await;
+    let auth_proxy = spawn_http_proxy(HttpProxyMode::RequireAuth).await;
+
+    // 1. Connect error via HttpTransporter with userinfo + presigned query string.
+    let transport = ProxyConfig::http(dead_proxy.addr.to_string())
+        .build_transport()
+        .unwrap();
+    let req = http::Request::get(
+        "http://alice:secret-url-pass@127.0.0.1:9999/bucket/key?X-Amz-Signature=top-secret-sig",
+    )
+    .body(opendal::Buffer::new())
+    .unwrap();
+    let err = transport.fetch(req).await.err().unwrap();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Unreachable)
+    );
+    let display = format!("{err}");
+    assert!(
+        display.contains("http://127.0.0.1:9999/bucket/key"),
+        "Display should contain sanitized URL: {display}"
+    );
+    assert!(!display.contains("top-secret-sig"));
+    assert!(!display.contains("secret-url-pass"));
+
+    // 2. Plaintext 407 via HttpTransporter with userinfo + presigned query string.
+    let transport = ProxyConfig::http(auth_proxy.addr.to_string())
+        .build_transport()
+        .unwrap();
+    let req = http::Request::get(
+        "http://alice:secret-url-pass@127.0.0.1:9999/bucket/key?X-Amz-Signature=top-secret-sig",
+    )
+    .body(opendal::Buffer::new())
+    .unwrap();
+    let err = transport.fetch(req).await.err().unwrap();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::AuthFailed)
+    );
+    let display = format!("{err}");
+    assert!(
+        display.contains("http://127.0.0.1:9999/bucket/key"),
+        "407 Display should contain sanitized URL: {display}"
+    );
+    assert!(!display.contains("top-secret-sig"));
+    assert!(!display.contains("secret-url-pass"));
+}
+
+// ---------------------------------------------------------------------------
+// LOW 6: Remaining 4 upstream TunnelError / SocksError messages
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn classifies_remaining_upstream_tunnel_and_socks5_error_messages() {
+    let (https_origin, ca_pem) = spawn_https_origin(OriginBehavior::Ok).await;
+    let https_endpoint = format!("https://{}", https_origin.addr);
+
+    // 1. `tunnel error: proxy response headers too long` (> 8192 bytes without \r\n\r\n).
+    let long_headers_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let long_headers_addr = long_headers_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = long_headers_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                // Use a single header exceeding 8192 bytes (without >100 header lines)
+                // so httparse returns `Status::Partial` at buffer exhaustion -> `ProxyHeadersTooLong`.
+                let mut resp = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+                resp.resize(9000, b'a');
+                let _ = stream.write_all(&resp).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    let cfg = ProxyConfig::http(long_headers_addr.to_string());
+    let (op, _) = op_for(&https_endpoint, &cfg, Some(&ca_pem));
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Rejected),
+        "ProxyHeadersTooLong must be Rejected: {err:?}"
+    );
+    assert!(format!("{err:?}").contains("proxy response headers too long"));
+
+    // 2. `tunnel error: io error establishing tunnel` (TCP RST via SO_LINGER(0)).
+    let rst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rst_addr = rst_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = rst_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.set_zero_linger();
+                drop(stream);
+            });
+        }
+    });
+    let cfg = ProxyConfig::http(rst_addr.to_string());
+    let (op, _) = op_for(&https_endpoint, &cfg, Some(&ca_pem));
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Rejected),
+        "TunnelError::Io must be Rejected: {err:?}"
+    );
+    assert!(format!("{err:?}").contains("io error establishing tunnel"));
+
+    // 3. `SOCKS error: server implements authentication incorrectly` (AuthError::MethodMismatch).
+    let mismatch_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mismatch_addr = mismatch_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = mismatch_listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                if stream.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let mut methods = vec![0u8; head[1] as usize];
+                if stream.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                // Client offered NoAuth (0x00); reply with UserPass (0x02) -> MethodMismatch.
+                let _ = stream.write_all(&[0x05, 0x02]).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    let cfg = ProxyConfig::socks5(mismatch_addr.to_string());
+    let (op, _) = op_for(&https_endpoint, &cfg, Some(&ca_pem));
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::AuthFailed),
+        "AuthError::MethodMismatch must be AuthFailed: {err:?}"
+    );
+    assert!(err.is_permanent());
+    assert!(format!("{err:?}").contains("server implements authentication incorrectly"));
+
+    // 4. `SOCKS error: host address is more than 255 characters` (SocksV5Error::HostTooLong).
+    let socks_proxy = spawn_socks5(Socks5Mode::Allow).await;
+    let long_host = format!(
+        "{}.{}.{}.{}.{}.invalid",
+        "a".repeat(55),
+        "b".repeat(55),
+        "c".repeat(55),
+        "d".repeat(55),
+        "e".repeat(55)
+    );
+    assert!(long_host.len() > 255);
+    let cfg = ProxyConfig::socks5(socks_proxy.addr.to_string());
+    let (op, _) = op_for(&format!("http://{long_host}"), &cfg, None);
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Rejected),
+        "SocksV5Error::HostTooLong must be Rejected: {err:?}"
+    );
+    assert!(format!("{err:?}").contains("host address is more than 255 characters"));
 }

@@ -75,9 +75,10 @@ the hop to the proxy itself — a plain `http` proxy still serves HTTPS destinat
 
 `build_layer_with(reqwest::ClientBuilder)` and `build_transport_with(reqwest::ClientBuilder)` let
 you compose the proxy with custom reqwest settings (custom root certificates, connection pool
-tuning, and so on) while keeping `proxy_error` classification intact. `build_transport()`,
-`build_client()`, and `apply(reqwest::ClientBuilder)` are also available when you only need the
-transport or underlying client.
+tuning, and so on) while keeping `proxy_error` classification intact. Any proxy previously set on
+the `ClientBuilder` is replaced by this config. `build_transport()`, `build_client()`, and
+`apply(reqwest::ClientBuilder)` are also available when you only need the transport or underlying
+client.
 
 Credentials are never rendered: the `Debug` impl redacts both `with_auth` values and userinfo
 embedded in a URL, and no error message echoes the raw address or password.
@@ -102,7 +103,8 @@ let layer = ProxyConfig::http("127.0.0.1:8080")
 - **No DNS lookup before matching**: IP and CIDR rules only match literal IP addresses in the
   target URL; hostnames are not resolved before checking the list.
 - **Unsupported**: port numbers (`example.com:8080`), glob patterns (`*.example.com`, `192.168.*`),
-  bracketed IPv6 entries in the list (`[::1]`), and Windows `<local>`.
+  bracketed IPv6 entries in the list (`[::1]`), Windows `<local>`, and non-ASCII domain names
+  (write internationalized domains in ASCII Punycode `xn--...` form).
 - **Environment isolation**: when `no_proxy` is not called (or cleared with `no_proxy("")`), all
   traffic goes through the proxy. `NO_PROXY` / `no_proxy` environment variables never take effect
   automatically.
@@ -146,13 +148,19 @@ async fn read_object(op: &Operator) -> opendal::Result<()> {
   - Classification relies on upstream `reqwest`/`hyper-util` error messages on a best-effort basis;
     if an upstream message is not recognized, `proxy_error(&err)` returns `None` and the original
     error is preserved intact.
+  - If only `timeout()` (overall request timeout) is set without `connect_timeout()`, a stalled
+    proxy is not tagged as `TimedOut`. Likewise, if a plaintext HTTP proxy accepts TCP and stalls
+    before sending response headers, `connect_timeout()` has already succeeded and it is not tagged.
   - For plaintext `http://` targets over an HTTP/HTTPS proxy, HTTP 407 is intercepted as
-    `AuthFailed`, but proxy-generated 403/502 responses are indistinguishable on the wire from
-    origin 403/502 responses and are not tagged. Over SOCKS5, HTTPS tunnels, or `no_proxy` hosts,
-    HTTP 407 is left untouched as an origin response.
+    `AuthFailed` (which also matches an HTTP 407 returned by the origin itself, since the two are
+    indistinguishable on plaintext HTTP), while proxy-generated 403/502 responses are
+    indistinguishable from origin 403/502 responses and are not tagged. Over SOCKS5, HTTPS tunnels,
+    or `no_proxy` hosts, HTTP 407 is left untouched as an origin response.
   - Mid-transfer response body disconnects are not tagged as proxy errors.
-  - If an HTTP redirect inside `reqwest` crosses the `no_proxy` boundary, classification uses the
-    request URI prior to the redirect.
+  - If an HTTP redirect inside `reqwest` crosses the `no_proxy` boundary, connect-phase error
+    classification uses the request URI prior to the redirect. With an `https://` proxy, an
+    `http://` → `https://` redirect that fails the origin's TLS check cannot be distinguished from
+    a TLS error talking to the `https://` proxy itself.
 
 ## Notes
 

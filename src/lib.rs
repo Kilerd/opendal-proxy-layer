@@ -114,6 +114,7 @@ use opendal_http_transport_reqwest::ReqwestTransport;
 pub use crate::error::proxy_error;
 pub use crate::error::ProxyError;
 pub use crate::error::ProxyErrorKind;
+use crate::error::ProxySchemeKind;
 use crate::transport::ProxyTransport;
 
 /// The proxy protocol, used to derive a URL scheme from a bare `host:port`.
@@ -207,6 +208,13 @@ impl ProxyConfig {
             "https" => (Protocol::Https, true),
             "socks5" => (Protocol::Socks5, false),
             "socks5h" => (Protocol::Socks5, true),
+            "socks" => {
+                return Err(Error::new(
+                    ErrorKind::ConfigInvalid,
+                    "unsupported proxy scheme \"socks\", use socks5 or socks5h (recommended)",
+                )
+                .with_context("scheme", scheme.to_string()));
+            }
             _ => {
                 return Err(Error::new(
                     ErrorKind::ConfigInvalid,
@@ -314,38 +322,120 @@ impl ProxyConfig {
         }
     }
 
-    /// Whether the effective proxy URL uses HTTP or HTTPS (as opposed to SOCKS).
-    fn is_http_proxy(&self) -> bool {
-        let url = self.proxy_url();
-        url.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-        })
-    }
+    /// Validate the proxy URL and return the parsed `reqwest::Url` (with auth
+    /// and default SOCKS5 port applied, matching `reqwest::Proxy`) plus its
+    /// [`ProxySchemeKind`].
+    ///
+    /// Also verifies that `hyper-util`'s `Matcher` (the exact matcher used by
+    /// `reqwest`) accepts the normalized URL for both `http` and `https`
+    /// targets, preventing malformed or unsupported proxy URLs from silently
+    /// falling back to direct connections.
+    fn validated_proxy_url(&self) -> Result<(reqwest::Url, ProxySchemeKind)> {
+        let raw = self.proxy_url();
+        let scheme = raw
+            .split_once("://")
+            .map(|(scheme, _)| scheme)
+            .ok_or_else(|| {
+                Error::new(ErrorKind::ConfigInvalid, "invalid proxy address")
+                    .with_context("address", self.redacted_address())
+            })?;
 
-    /// Build the [`reqwest::Proxy`] described by this config.
-    fn proxy(&self) -> Result<reqwest::Proxy> {
-        let mut proxy = reqwest::Proxy::all(self.proxy_url()).map_err(|err| {
+        let scheme_kind = match scheme {
+            "http" => ProxySchemeKind::PlainHttp,
+            "https" => ProxySchemeKind::Https,
+            "socks5" | "socks5h" => ProxySchemeKind::Socks,
+            "socks" => {
+                return Err(Error::new(
+                    ErrorKind::ConfigInvalid,
+                    "unsupported proxy scheme \"socks\", use socks5 or socks5h (recommended)",
+                )
+                .with_context("scheme", scheme.to_string()));
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::ConfigInvalid,
+                    "unsupported proxy scheme, expected http, https, socks5 or socks5h",
+                )
+                .with_context("scheme", scheme.to_string()));
+            }
+        };
+
+        let mut parsed = reqwest::Url::parse(&raw).map_err(|err| {
             Error::new(ErrorKind::ConfigInvalid, "invalid proxy address")
                 .with_context("address", self.redacted_address())
                 .set_source(err)
         })?;
-        if let Some((username, password)) = &self.auth {
-            proxy = proxy.basic_auth(username, password);
+
+        if parsed.host_str().is_none() {
+            return Err(
+                Error::new(ErrorKind::ConfigInvalid, "invalid proxy address")
+                    .with_context("address", self.redacted_address()),
+            );
         }
+
+        if matches!(parsed.scheme(), "socks5" | "socks5h") && parsed.port().is_none() {
+            let _ = parsed.set_port(Some(1080));
+        }
+
+        if let Some((username, password)) = &self.auth {
+            if parsed.set_username(username).is_err()
+                || parsed.set_password(Some(password)).is_err()
+            {
+                return Err(
+                    Error::new(ErrorKind::ConfigInvalid, "invalid proxy address")
+                        .with_context("address", self.redacted_address()),
+                );
+            }
+        }
+
+        // Verify with the exact `hyper-util` matcher that `reqwest::Proxy` uses:
+        // if `hyper-util` cannot parse the URL as an `http::Uri` (e.g. non-ASCII
+        // SOCKS5 host or invalid characters), `reqwest` would silently send
+        // traffic direct instead of failing.
+        let check_matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all(parsed.as_str())
+            .build();
+        let intercepts_http = check_matcher
+            .intercept(&http::Uri::from_static("http://example.com"))
+            .is_some();
+        let intercepts_https = check_matcher
+            .intercept(&http::Uri::from_static("https://example.com"))
+            .is_some();
+        if !intercepts_http || !intercepts_https {
+            return Err(
+                Error::new(ErrorKind::ConfigInvalid, "invalid proxy address")
+                    .with_context("address", self.redacted_address()),
+            );
+        }
+
+        Ok((parsed, scheme_kind))
+    }
+
+    /// Build the [`reqwest::Proxy`] described by this config.
+    fn proxy(&self) -> Result<(reqwest::Proxy, ProxySchemeKind)> {
+        let (parsed, scheme_kind) = self.validated_proxy_url()?;
+        let mut proxy = reqwest::Proxy::all(parsed).map_err(|err| {
+            Error::new(ErrorKind::ConfigInvalid, "invalid proxy address")
+                .with_context("address", self.redacted_address())
+                .set_source(err)
+        })?;
         if let Some(no_proxy) = &self.no_proxy {
             proxy = proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy));
         }
-        Ok(proxy)
+        Ok((proxy, scheme_kind))
     }
 
     /// Apply this proxy (and any timeouts) onto an existing [`reqwest::ClientBuilder`].
     ///
-    /// Use this when you only need a configured `reqwest::ClientBuilder`. If
-    /// you are building an OpenDAL transport or layer and want [`proxy_error`]
-    /// classification preserved, prefer [`build_layer_with`](Self::build_layer_with)
-    /// or [`build_transport_with`](Self::build_transport_with).
+    /// Replaces any proxy previously configured on `builder` (and disables
+    /// automatic system/environment proxies) so traffic always follows this
+    /// config. If you are building an OpenDAL transport or layer and want
+    /// [`proxy_error`] classification preserved, prefer
+    /// [`build_layer_with`](Self::build_layer_with) or
+    /// [`build_transport_with`](Self::build_transport_with).
     pub fn apply(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
-        let mut builder = builder.proxy(self.proxy()?);
+        let (proxy, _) = self.proxy()?;
+        let mut builder = builder.no_proxy().proxy(proxy);
         if let Some(timeout) = self.connect_timeout {
             builder = builder.connect_timeout(timeout);
         }
@@ -358,23 +448,38 @@ impl ProxyConfig {
     /// Build a [`reqwest::Client`] that dials through this proxy.
     pub fn build_client(&self) -> Result<reqwest::Client> {
         self.build_client_with(reqwest::Client::builder())
+            .map(|(client, _)| client)
     }
 
-    fn build_client_with(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {
-        self.apply(builder)?.build().map_err(|err| {
+    fn build_client_with(
+        &self,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<(reqwest::Client, ProxySchemeKind)> {
+        let (proxy, scheme_kind) = self.proxy()?;
+        let mut builder = builder.no_proxy().proxy(proxy);
+        if let Some(timeout) = self.connect_timeout {
+            builder = builder.connect_timeout(timeout);
+        }
+        if let Some(timeout) = self.timeout {
+            builder = builder.timeout(timeout);
+        }
+        let client = builder.build().map_err(|err| {
             Error::new(ErrorKind::Unexpected, "failed to build proxy http client").set_source(err)
-        })
+        })?;
+        Ok((client, scheme_kind))
     }
 
     /// Build the [`HttpTransporter`] described by this config on top of a
     /// custom [`reqwest::ClientBuilder`] (for custom root certificates,
     /// connection pool tuning, etc.), preserving [`proxy_error`] tagging.
+    ///
+    /// Any proxy previously configured on `builder` is replaced by this config.
     pub fn build_transport_with(&self, builder: reqwest::ClientBuilder) -> Result<HttpTransporter> {
-        let client = self.build_client_with(builder)?;
+        let (client, scheme_kind) = self.build_client_with(builder)?;
         Ok(HttpTransporter::new(ProxyTransport::new(
             client,
             self.no_proxy.as_deref(),
-            self.is_http_proxy(),
+            scheme_kind,
         )))
     }
 
@@ -390,6 +495,8 @@ impl ProxyConfig {
     /// Build the [`ProxyLayer`] described by this config on top of a custom
     /// [`reqwest::ClientBuilder`] (for custom root certificates, connection
     /// pool tuning, etc.), preserving [`proxy_error`] tagging.
+    ///
+    /// Any proxy previously configured on `builder` is replaced by this config.
     pub fn build_layer_with(&self, builder: reqwest::ClientBuilder) -> Result<ProxyLayer> {
         Ok(ProxyLayer::new(self.build_transport_with(builder)?))
     }

@@ -18,8 +18,7 @@ use opendal_proxy_layer::ProxyLayer;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-#[cfg(not(target_os = "macos"))]
-use tokio::net::TcpSocket;
+use tokio::net::TcpStream;
 
 const ORIGIN_BODY: &str = "hello direct";
 
@@ -67,34 +66,22 @@ impl Drop for EnvGuard {
 
 struct DeadAddress {
     addr: SocketAddr,
-    #[cfg(not(target_os = "macos"))]
-    _socket: TcpSocket,
+    _client: TcpStream,
+    _server: TcpStream,
 }
 
-#[cfg(not(target_os = "macos"))]
-fn dead_address() -> DeadAddress {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = socket.local_addr().unwrap();
+async fn dead_address() -> DeadAddress {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(server_addr), listener.accept());
+    let client = client.unwrap();
+    let (server, _) = server.unwrap();
+    let addr = client.local_addr().unwrap();
     DeadAddress {
         addr,
-        _socket: socket,
+        _client: client,
+        _server: server,
     }
-}
-
-#[cfg(target_os = "macos")]
-fn dead_address() -> DeadAddress {
-    for port in 1u16..=64 {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        if let Err(err) =
-            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50))
-        {
-            if err.kind() == std::io::ErrorKind::ConnectionRefused {
-                return DeadAddress { addr };
-            }
-        }
-    }
-    panic!("could not find a refused low localhost port on macOS");
 }
 
 async fn spawn_origin() -> (SocketAddr, Arc<AtomicUsize>) {
@@ -128,7 +115,7 @@ async fn spawn_origin() -> (SocketAddr, Arc<AtomicUsize>) {
 
 async fn check_env_no_proxy_does_not_silently_bypass() {
     let (origin, origin_conns) = spawn_origin().await;
-    let dead = dead_address();
+    let dead = dead_address().await;
 
     let _env = EnvGuard::set(&[
         ("NO_PROXY", "127.0.0.1,localhost,*"),
@@ -156,7 +143,7 @@ async fn check_env_no_proxy_does_not_silently_bypass() {
 
 async fn check_direct_layer_ignores_proxy_env_vars() {
     let (origin, origin_conns) = spawn_origin().await;
-    let dead = dead_address();
+    let dead = dead_address().await;
     let dead_url = format!("http://{}", dead.addr);
 
     let _env = EnvGuard::set(&[
@@ -176,7 +163,7 @@ async fn check_direct_layer_ignores_proxy_env_vars() {
     assert_eq!(origin_conns.load(Ordering::SeqCst), 1);
 
     // Direct errors must never be tagged as proxy errors.
-    let dead_origin = dead_address();
+    let dead_origin = dead_address().await;
     let op =
         Operator::new(services::Http::default().endpoint(&format!("http://{}", dead_origin.addr)))
             .unwrap()

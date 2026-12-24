@@ -31,8 +31,6 @@ use rcgen::SanType;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-#[cfg(not(target_os = "macos"))]
-use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
@@ -206,40 +204,28 @@ async fn spawn_https_origin() -> (OriginHandle, String) {
     (OriginHandle { addr, connections }, tls.ca_pem)
 }
 
-/// A reserved unreachable localhost address that cannot be stolen by parallel
-/// tests calling `bind("127.0.0.1:0")`.
+/// Holds an established localhost TCP connection whose client-side ephemeral
+/// port is reserved for the lifetime of the test while nothing listens on it,
+/// causing connection attempts to receive immediate `ECONNREFUSED` on Linux,
+/// macOS, and Windows without port-reuse races.
 struct DeadAddress {
     addr: std::net::SocketAddr,
-    #[cfg(not(target_os = "macos"))]
-    _socket: TcpSocket,
+    _client: TcpStream,
+    _server: TcpStream,
 }
 
-/// Reserve a localhost port without calling `listen`, so connection attempts
-/// are refused while no parallel test can claim the same port.
-#[cfg(not(target_os = "macos"))]
-fn dead_address() -> DeadAddress {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = socket.local_addr().unwrap();
+async fn dead_address() -> DeadAddress {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(server_addr), listener.accept());
+    let client = client.unwrap();
+    let (server, _) = server.unwrap();
+    let addr = client.local_addr().unwrap();
     DeadAddress {
         addr,
-        _socket: socket,
+        _client: client,
+        _server: server,
     }
-}
-
-/// On macOS/XNU, a bound-but-not-listening TCP socket drops SYNs instead of
-/// sending RST. Pick a low non-ephemeral port that refuses immediately.
-#[cfg(target_os = "macos")]
-fn dead_address() -> DeadAddress {
-    for port in 1u16..=64 {
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        if let Err(err) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
-            if err.kind() == std::io::ErrorKind::ConnectionRefused {
-                return DeadAddress { addr };
-            }
-        }
-    }
-    panic!("could not find a refused low localhost port on macOS");
 }
 
 /// Builds the operator through the `opendal` facade on purpose: the layer is
@@ -492,7 +478,7 @@ async fn socks5_local_dns_mode_sends_ipv4_target() {
 #[tokio::test]
 async fn socks5_fails_when_the_proxy_is_unreachable() {
     let origin = spawn_origin().await;
-    let dead = dead_address();
+    let dead = dead_address().await;
 
     let op = http_operator(
         origin,
@@ -675,7 +661,7 @@ async fn http_authenticates_from_url_userinfo() {
 #[tokio::test]
 async fn http_fails_when_the_proxy_is_unreachable() {
     let origin = spawn_origin().await;
-    let dead = dead_address();
+    let dead = dead_address().await;
 
     let op = http_operator(
         origin,
@@ -776,7 +762,7 @@ async fn socks5_routes_https_traffic_through_the_proxy() {
 #[tokio::test]
 async fn https_fails_without_direct_fallback_when_http_proxy_is_unreachable() {
     let (origin, ca_pem) = spawn_https_origin().await;
-    let dead = dead_address();
+    let dead = dead_address().await;
 
     let config = ProxyConfig::http(dead.addr.to_string()).connect_timeout(Duration::from_secs(2));
     let (op, _) = https_operator(origin.addr, &config, &ca_pem);
@@ -795,7 +781,7 @@ async fn https_fails_without_direct_fallback_when_http_proxy_is_unreachable() {
 #[tokio::test]
 async fn https_fails_without_direct_fallback_when_socks5_proxy_is_unreachable() {
     let (origin, ca_pem) = spawn_https_origin().await;
-    let dead = dead_address();
+    let dead = dead_address().await;
 
     let config = ProxyConfig::socks5(dead.addr.to_string()).connect_timeout(Duration::from_secs(2));
     let (op, _) = https_operator(origin.addr, &config, &ca_pem);
