@@ -52,13 +52,16 @@
 //!   layer. In OpenDAL 0.59, that includes `S3::detect_region` and S3 STS
 //!   assume-role credential exchange when `role_arn` is configured (both use
 //!   the process-wide default `HttpTransporter`), as well as Hugging Face
-//!   (`hf`) uploads (which use the XET client's own HTTP stack).
+//!   (`hf`) uploads and downloads in the default `xet` mode (which use the XET
+//!   client's own HTTP stack; setting `download_mode("http")` or a non-empty
+//!   `HF_HUB_DISABLE_XET` routes downloads through the proxy).
 //! - The layer *replaces* the HTTP transport rather than wrapping it — a proxy
 //!   decides how connections are made, so there is nothing to forward to.
-//!   Layers that wrap the HTTP transport — including metrics layers and
-//!   `ConcurrentLimitLayer` — must be applied *after* [`ProxyLayer`], or it
-//!   will overwrite their transport wrapper. Layers that only sit above the
-//!   transport (`RetryLayer`, `LoggingLayer`) are unaffected.
+//!   Layers that wrap the HTTP transport — including metrics layers,
+//!   `ConcurrentLimitLayer`, `TracingLayer`, and `HotpathLayer` — must be
+//!   applied *after* [`ProxyLayer`], or it will overwrite their transport
+//!   wrapper. Layers that only sit above the transport (`RetryLayer`,
+//!   `LoggingLayer`) are unaffected.
 
 // We deliberately return `opendal_core::Result` to stay consistent with
 // OpenDAL's own API surface; its `Error` is a large enum, which trips this lint.

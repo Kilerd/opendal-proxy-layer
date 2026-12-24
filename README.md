@@ -85,12 +85,14 @@ embedded in a URL, and no error message echoes the raw address.
 - Requests that do not use the operator's `HttpTransporter` bypass this layer. In OpenDAL 0.59,
   that includes `S3::detect_region` and the STS assume-role credential-exchange request when S3 is
   configured with `role_arn` (both use the process-wide default `HttpTransporter`), as well as
-  Hugging Face (`hf`) uploads (which use the XET client's own HTTP stack).
+  Hugging Face (`hf`) uploads and downloads in the default `xet` mode (which use the XET client's
+  own HTTP stack; setting `download_mode("http")` or a non-empty `HF_HUB_DISABLE_XET` routes
+  downloads through the proxy).
 - The layer *replaces* the HTTP transport rather than wrapping it — a proxy decides how connections
   are made, so there is nothing to forward to. Layers that wrap the HTTP transport — including
-  metrics layers and `ConcurrentLimitLayer` — must be applied *after* `ProxyLayer`, or `ProxyLayer`
-  will overwrite their transport wrapper. Layers that only sit above the transport (`RetryLayer`,
-  `LoggingLayer`) are unaffected.
+  metrics layers, `ConcurrentLimitLayer`, `TracingLayer`, and `HotpathLayer` — must be applied
+  *after* `ProxyLayer`, or `ProxyLayer` will overwrite their transport wrapper. Layers that only
+  sit above the transport (`RetryLayer`, `LoggingLayer`) are unaffected.
 
 ## Features and TLS
 
