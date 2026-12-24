@@ -32,15 +32,45 @@
 //! # Ok::<(), opendal::Error>(())
 //! ```
 //!
-//! Use [`ProxyConfig::http`] for an HTTP proxy, or [`ProxyConfig::from_url`]
-//! when the proxy comes from configuration as a URL:
+//! Use [`ProxyConfig::http`] for an HTTP proxy, [`ProxyConfig::from_url`]
+//! when the proxy comes from configuration as a URL, or [`ProxyLayer::direct`]
+//! to explicitly disable all proxies (including system proxy and env vars):
 //!
 //! ```
-//! use opendal_proxy_layer::ProxyConfig;
+//! use opendal_proxy_layer::{ProxyConfig, ProxyLayer};
 //!
-//! let layer = ProxyConfig::http("127.0.0.1:8080").build_layer()?;
+//! let layer = ProxyConfig::http("127.0.0.1:8080")
+//!     .no_proxy("localhost, 127.0.0.1, 10.0.0.0/8")
+//!     .build_layer()?;
 //! let from_env = ProxyConfig::from_url("socks5h://user:secret@127.0.0.1:1080")?.build_layer()?;
+//! let direct = ProxyLayer::direct()?;
 //! # Ok::<(), opendal_core::Error>(())
+//! ```
+//!
+//! When an operation fails, [`proxy_error`] reports whether the configured
+//! proxy caused the error:
+//!
+//! ```no_run
+//! use opendal::services;
+//! use opendal::Operator;
+//! use opendal_proxy_layer::{proxy_error, ProxyConfig, ProxyError, ProxyErrorKind};
+//!
+//! # async fn example() -> opendal::Result<()> {
+//! let op = Operator::new(services::Http::default().endpoint("https://example.com"))?.layer(
+//!     ProxyConfig::http("127.0.0.1:8080").build_layer()?,
+//! );
+//! if let Err(err) = op.read("/file").await {
+//!     match proxy_error(&err).map(ProxyError::kind) {
+//!         Some(ProxyErrorKind::Unreachable) => { /* proxy unreachable or bad https-proxy cert */ }
+//!         Some(ProxyErrorKind::TimedOut) => { /* connect timeout through proxy */ }
+//!         Some(ProxyErrorKind::AuthFailed) => { /* 407 or SOCKS5 auth failed */ }
+//!         Some(ProxyErrorKind::Rejected) => { /* proxy refused or failed to open tunnel */ }
+//!         None => { /* origin error, origin TLS error, bypassed host, or stream drop */ }
+//!         _ => {}
+//!     }
+//! }
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Notes
@@ -67,6 +97,9 @@
 // OpenDAL's own API surface; its `Error` is a large enum, which trips this lint.
 #![allow(clippy::result_large_err)]
 
+mod error;
+mod transport;
+
 use std::time::Duration;
 
 use opendal_core::raw::Layer;
@@ -77,6 +110,11 @@ use opendal_core::HttpTransporter;
 use opendal_core::OperationContext;
 use opendal_core::Result;
 use opendal_http_transport_reqwest::ReqwestTransport;
+
+pub use crate::error::proxy_error;
+pub use crate::error::ProxyError;
+pub use crate::error::ProxyErrorKind;
+use crate::transport::ProxyTransport;
 
 /// The proxy protocol, used to derive a URL scheme from a bare `host:port`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +138,8 @@ pub struct ProxyConfig {
     address: String,
     /// Optional username/password authentication for the proxy.
     auth: Option<(String, String)>,
+    /// Optional comma-separated `no_proxy` exclusion list.
+    no_proxy: Option<String>,
     /// SOCKS5 only: `true` -> `socks5h` (proxy-side DNS), `false` -> `socks5`.
     remote_dns: bool,
     /// Timeout for establishing the connection to the proxy.
@@ -114,6 +154,7 @@ impl ProxyConfig {
             protocol,
             address: address.into(),
             auth: None,
+            no_proxy: None,
             remote_dns: true,
             connect_timeout: None,
             timeout: None,
@@ -179,6 +220,7 @@ impl ProxyConfig {
             protocol,
             address: url,
             auth: None,
+            no_proxy: None,
             remote_dns,
             connect_timeout: None,
             timeout: None,
@@ -188,6 +230,30 @@ impl ProxyConfig {
     /// Set username/password authentication for the proxy.
     pub fn with_auth(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
         self.auth = Some((username.into(), password.into()));
+        self
+    }
+
+    /// Exclude matching hosts from being routed through this proxy.
+    ///
+    /// Uses `reqwest::NoProxy` rules: a comma-separated list of domains (with
+    /// or without a leading `.`, matching both the domain and its subdomains,
+    /// case-insensitive), IPv4/IPv6 addresses, CIDR ranges (e.g.
+    /// `192.168.1.0/24`, `2001::/17`), or `*` for all domain hostnames.
+    ///
+    /// Notes on matching behavior:
+    /// - `*` only matches domain names, not IP literals; to exclude all IP
+    ///   literals as well, include `0.0.0.0/0, ::/0`.
+    /// - IP and CIDR rules only match literal IP addresses in the URL; hostnames
+    ///   are not resolved before matching.
+    /// - Port numbers (`example.com:8080`), glob patterns (`*.example.com`,
+    ///   `192.168.*`), bracketed IPv6 entries (`[::1]`), and Windows `<local>`
+    ///   are not supported.
+    /// - Passing an empty string clears any previously configured list.
+    /// - Environment variables (`NO_PROXY` / `no_proxy`) are never read
+    ///   automatically.
+    pub fn no_proxy(mut self, list: impl Into<String>) -> Self {
+        let list = list.into();
+        self.no_proxy = (!list.is_empty()).then_some(list);
         self
     }
 
@@ -248,6 +314,14 @@ impl ProxyConfig {
         }
     }
 
+    /// Whether the effective proxy URL uses HTTP or HTTPS (as opposed to SOCKS).
+    fn is_http_proxy(&self) -> bool {
+        let url = self.proxy_url();
+        url.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
+    }
+
     /// Build the [`reqwest::Proxy`] described by this config.
     fn proxy(&self) -> Result<reqwest::Proxy> {
         let mut proxy = reqwest::Proxy::all(self.proxy_url()).map_err(|err| {
@@ -258,13 +332,18 @@ impl ProxyConfig {
         if let Some((username, password)) = &self.auth {
             proxy = proxy.basic_auth(username, password);
         }
+        if let Some(no_proxy) = &self.no_proxy {
+            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy));
+        }
         Ok(proxy)
     }
 
     /// Apply this proxy (and any timeouts) onto an existing [`reqwest::ClientBuilder`].
     ///
-    /// Use this when you need to compose the proxy with your own reqwest
-    /// settings (custom root certificates, connection pool tuning, ...).
+    /// Use this when you only need a configured `reqwest::ClientBuilder`. If
+    /// you are building an OpenDAL transport or layer and want [`proxy_error`]
+    /// classification preserved, prefer [`build_layer_with`](Self::build_layer_with)
+    /// or [`build_transport_with`](Self::build_transport_with).
     pub fn apply(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
         let mut builder = builder.proxy(self.proxy()?);
         if let Some(timeout) = self.connect_timeout {
@@ -278,12 +357,25 @@ impl ProxyConfig {
 
     /// Build a [`reqwest::Client`] that dials through this proxy.
     pub fn build_client(&self) -> Result<reqwest::Client> {
-        self.apply(reqwest::Client::builder())?
-            .build()
-            .map_err(|err| {
-                Error::new(ErrorKind::Unexpected, "failed to build proxy http client")
-                    .set_source(err)
-            })
+        self.build_client_with(reqwest::Client::builder())
+    }
+
+    fn build_client_with(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {
+        self.apply(builder)?.build().map_err(|err| {
+            Error::new(ErrorKind::Unexpected, "failed to build proxy http client").set_source(err)
+        })
+    }
+
+    /// Build the [`HttpTransporter`] described by this config on top of a
+    /// custom [`reqwest::ClientBuilder`] (for custom root certificates,
+    /// connection pool tuning, etc.), preserving [`proxy_error`] tagging.
+    pub fn build_transport_with(&self, builder: reqwest::ClientBuilder) -> Result<HttpTransporter> {
+        let client = self.build_client_with(builder)?;
+        Ok(HttpTransporter::new(ProxyTransport::new(
+            client,
+            self.no_proxy.as_deref(),
+            self.is_http_proxy(),
+        )))
     }
 
     /// Build the [`HttpTransporter`] described by this config.
@@ -292,9 +384,14 @@ impl ProxyConfig {
     /// [`OperationContext`] directly; [`build_layer`](Self::build_layer) is the
     /// more convenient path.
     pub fn build_transport(&self) -> Result<HttpTransporter> {
-        Ok(HttpTransporter::new(ReqwestTransport::new(
-            self.build_client()?,
-        )))
+        self.build_transport_with(reqwest::Client::builder())
+    }
+
+    /// Build the [`ProxyLayer`] described by this config on top of a custom
+    /// [`reqwest::ClientBuilder`] (for custom root certificates, connection
+    /// pool tuning, etc.), preserving [`proxy_error`] tagging.
+    pub fn build_layer_with(&self, builder: reqwest::ClientBuilder) -> Result<ProxyLayer> {
+        Ok(ProxyLayer::new(self.build_transport_with(builder)?))
     }
 
     /// Build the [`ProxyLayer`] described by this config.
@@ -302,7 +399,7 @@ impl ProxyConfig {
     /// Fails if the proxy address is malformed or the HTTP client cannot be
     /// built, so applying the returned layer is infallible.
     pub fn build_layer(&self) -> Result<ProxyLayer> {
-        Ok(ProxyLayer::new(self.build_transport()?))
+        self.build_layer_with(reqwest::Client::builder())
     }
 }
 
@@ -313,6 +410,7 @@ impl std::fmt::Debug for ProxyConfig {
             .field("scheme", &self.scheme())
             .field("address", &self.redacted_address())
             .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
+            .field("no_proxy", &self.no_proxy)
             .field("connect_timeout", &self.connect_timeout)
             .field("timeout", &self.timeout)
             .finish()
@@ -320,9 +418,10 @@ impl std::fmt::Debug for ProxyConfig {
 }
 
 /// An OpenDAL [`Layer`] that routes the operator's HTTP traffic through a
-/// proxy.
+/// proxy, or explicitly forces direct connections via [`ProxyLayer::direct`].
 ///
-/// Build one via [`ProxyConfig::build_layer`].
+/// Build a proxying layer via [`ProxyConfig::build_layer`] or
+/// [`ProxyConfig::build_layer_with`].
 #[derive(Clone, Debug)]
 pub struct ProxyLayer {
     transport: HttpTransporter,
@@ -331,9 +430,29 @@ pub struct ProxyLayer {
 impl ProxyLayer {
     /// Wrap an already-built proxy [`HttpTransporter`] as a layer.
     ///
-    /// Most callers want [`ProxyConfig::build_layer`] instead.
+    /// Most callers want [`ProxyConfig::build_layer`],
+    /// [`ProxyConfig::build_layer_with`], or [`ProxyLayer::direct`] instead.
     pub fn new(transport: HttpTransporter) -> Self {
         Self { transport }
+    }
+
+    /// Build a layer that explicitly bypasses all proxies, ignoring system
+    /// proxy settings and environment variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+    /// `ALL_PROXY`, `NO_PROXY`).
+    ///
+    /// Aside from disabling proxies, the underlying `reqwest::Client` uses the
+    /// same defaults as OpenDAL's default `ReqwestTransport`.
+    pub fn direct() -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|err| {
+                Error::new(ErrorKind::Unexpected, "failed to build direct http client")
+                    .set_source(err)
+            })?;
+        Ok(Self::new(HttpTransporter::new(ReqwestTransport::new(
+            client,
+        ))))
     }
 }
 

@@ -22,6 +22,11 @@ rustls = ["reqwest/rustls", "opendal-http-transport-reqwest/rustls"]
 native-tls = ["reqwest/native-tls", "opendal-http-transport-reqwest/native-tls"]
 
 [dependencies]
+# Used for `HttpTransport` request/response types and checking HTTP 407 responses.
+http = "1"
+# Reuses reqwest's own proxy matcher so error classification follows the exact
+# same `no_proxy` rules without duplicating host/CIDR parsing.
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
 # Depend on the core crate rather than the `opendal` facade: a layer needs none
 # of the services, and the facade re-exports core, so the types are identical
 # for downstream users of either crate.
