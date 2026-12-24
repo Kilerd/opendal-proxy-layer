@@ -33,6 +33,7 @@ use rcgen::SanType;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
@@ -206,13 +207,23 @@ async fn spawn_https_origin() -> (OriginHandle, String) {
     (OriginHandle { addr, connections }, tls.ca_pem)
 }
 
-/// Bind and immediately drop, yielding a port nothing is listening on.
-async fn dead_address() -> std::net::SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
+/// A bound-but-not-listening TCP socket that holds an ephemeral port reserved
+/// for the lifetime of a negative test so parallel tests cannot reuse it.
+struct DeadAddress {
+    addr: std::net::SocketAddr,
+    _socket: TcpSocket,
+}
+
+/// Reserve a localhost port without calling `listen`, so connection attempts
+/// are refused while no parallel test can claim the same port.
+fn dead_address() -> DeadAddress {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    DeadAddress {
+        addr,
+        _socket: socket,
+    }
 }
 
 /// Builds the operator through the `opendal` facade on purpose: the layer is
@@ -468,11 +479,11 @@ async fn socks5_local_dns_mode_sends_ipv4_target() {
 #[tokio::test]
 async fn socks5_fails_when_the_proxy_is_unreachable() {
     let origin = spawn_origin().await;
-    let dead = dead_address().await;
+    let dead = dead_address();
 
     let op = http_operator(
         origin,
-        ProxyConfig::socks5(dead.to_string()).connect_timeout(Duration::from_secs(2)),
+        ProxyConfig::socks5(dead.addr.to_string()).connect_timeout(Duration::from_secs(2)),
     );
 
     assert!(
@@ -651,11 +662,11 @@ async fn http_authenticates_from_url_userinfo() {
 #[tokio::test]
 async fn http_fails_when_the_proxy_is_unreachable() {
     let origin = spawn_origin().await;
-    let dead = dead_address().await;
+    let dead = dead_address();
 
     let op = http_operator(
         origin,
-        ProxyConfig::http(dead.to_string()).connect_timeout(Duration::from_secs(2)),
+        ProxyConfig::http(dead.addr.to_string()).connect_timeout(Duration::from_secs(2)),
     );
 
     assert!(
@@ -752,9 +763,9 @@ async fn socks5_routes_https_traffic_through_the_proxy() {
 #[tokio::test]
 async fn https_fails_without_direct_fallback_when_http_proxy_is_unreachable() {
     let (origin, ca_pem) = spawn_https_origin().await;
-    let dead = dead_address().await;
+    let dead = dead_address();
 
-    let config = ProxyConfig::http(dead.to_string()).connect_timeout(Duration::from_secs(2));
+    let config = ProxyConfig::http(dead.addr.to_string()).connect_timeout(Duration::from_secs(2));
     let (op, _) = https_operator(origin.addr, &config, &ca_pem);
 
     assert!(
@@ -771,9 +782,9 @@ async fn https_fails_without_direct_fallback_when_http_proxy_is_unreachable() {
 #[tokio::test]
 async fn https_fails_without_direct_fallback_when_socks5_proxy_is_unreachable() {
     let (origin, ca_pem) = spawn_https_origin().await;
-    let dead = dead_address().await;
+    let dead = dead_address();
 
-    let config = ProxyConfig::socks5(dead.to_string()).connect_timeout(Duration::from_secs(2));
+    let config = ProxyConfig::socks5(dead.addr.to_string()).connect_timeout(Duration::from_secs(2));
     let (op, _) = https_operator(origin.addr, &config, &ca_pem);
 
     assert!(

@@ -5,21 +5,35 @@
 An [OpenDAL](https://opendal.apache.org) layer that routes storage traffic through an HTTP or SOCKS5
 proxy.
 
-The layer replaces the operator's HTTP transport with one that dials through the proxy, so every
-HTTP-based service (S3, OSS, COS, GCS, WebDAV, OneDrive, Dropbox, ...) reaches its endpoint through
-it.
+The layer replaces the operator's HTTP transport with one that dials through the proxy, so
+HTTP-based services (S3, OSS, COS, GCS, WebDAV, OneDrive, Dropbox, ...) route their OpenDAL HTTP
+transport traffic through it.
 
 It depends on `opendal-core` rather than the `opendal` facade — a layer needs none of the services.
 Since the facade re-exports core, the layer applies to an `Operator` obtained from either crate.
 
 ## Usage
 
+This crate is not yet published on crates.io; add it as a git dependency alongside `opendal` (with
+the service feature you need, such as `services-s3`):
+
+```toml
+[dependencies]
+opendal = { version = "0.59", features = ["services-s3"] }
+opendal-proxy-layer = { git = "https://github.com/Kilerd/opendal-proxy-layer" }
+```
+
 ```rust
 use opendal::services;
 use opendal::Operator;
 use opendal_proxy_layer::ProxyConfig;
 
-let op = Operator::new(services::S3::default().bucket("my-bucket"))?.layer(
+let op = Operator::new(
+    services::S3::default()
+        .bucket("my-bucket")
+        .region("us-east-1"),
+)?
+.layer(
     ProxyConfig::socks5("127.0.0.1:1080")
         .with_auth("user", "secret") // optional proxy credentials
         .build_layer()?,
@@ -68,9 +82,15 @@ embedded in a URL, and no error message echoes the raw address.
 - Only HTTP-based services are affected. Services without a transport (`fs`, `memory`) and services
   with their own non-HTTP transport (`ftp`, `sftp`) are unaffected — applying the layer is harmless
   there, but it does nothing.
+- Requests that do not use the operator's `HttpTransporter` bypass this layer. In OpenDAL 0.59,
+  that includes `S3::detect_region` and the STS assume-role credential-exchange request when S3 is
+  configured with `role_arn` (both use the process-wide default `HttpTransporter`), as well as
+  Hugging Face (`hf`) uploads (which use the XET client's own HTTP stack).
 - The layer *replaces* the HTTP transport rather than wrapping it — a proxy decides how connections
-  are made, so there is nothing to forward to. Apply it before other layers that customize the
-  transport. Layers that sit above the transport (retry, logging, metrics) are unaffected.
+  are made, so there is nothing to forward to. Layers that wrap the HTTP transport — including
+  metrics layers and `ConcurrentLimitLayer` — must be applied *after* `ProxyLayer`, or `ProxyLayer`
+  will overwrite their transport wrapper. Layers that only sit above the transport (`RetryLayer`,
+  `LoggingLayer`) are unaffected.
 
 ## Features and TLS
 
@@ -79,6 +99,10 @@ single reqwest:
 
 - `rustls` (default) — matches OpenDAL's default reqwest transport.
 - `native-tls` — enable it with `default-features = false` if OpenDAL uses native-tls.
+
+If both `rustls` and `native-tls` are enabled (for example via Cargo feature unification), `reqwest`
+selects `native-tls` by default. If neither feature is enabled (`default-features = false` with no
+TLS feature), the library compiles, but HTTPS requests fail because no TLS backend is compiled in.
 
 ## Versions
 
