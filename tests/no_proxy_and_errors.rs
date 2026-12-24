@@ -1069,7 +1069,7 @@ async fn does_not_misclassify_mid_transfer_disconnect_or_post_connect_timeout() 
 }
 
 // ---------------------------------------------------------------------------
-// M3: Invalid / unsupported proxy URLs never fall back to direct
+// Invalid and unsupported proxy URLs never fall back to direct
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1124,7 +1124,7 @@ async fn rejects_invalid_and_unsupported_proxy_urls_without_silent_direct_fallba
 }
 
 // ---------------------------------------------------------------------------
-// LOW 1: Pre-existing proxies on ClientBuilder are replaced
+// Pre-existing proxies on ClientBuilder are replaced
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1153,7 +1153,7 @@ async fn builder_preconfigured_proxy_is_replaced_by_proxy_config() {
 }
 
 // ---------------------------------------------------------------------------
-// M1: Scheme-changing redirects (`http->https`, `https->http`)
+// Scheme-changing redirects (`http->https`, `https->http`)
 // ---------------------------------------------------------------------------
 
 async fn spawn_http_redirect_origin(location: String) -> SocketAddr {
@@ -1305,10 +1305,19 @@ async fn handles_scheme_changing_redirects_accurately() {
         "https->http proxy 407 must be tagged AuthFailed: {err:?}"
     );
     assert!(err.is_permanent());
+    let display = format!("{err}");
+    assert!(
+        display.contains(&format!("https://{https_redirector}/file")),
+        "407 Display should report original request URL: {display}"
+    );
+    assert!(
+        !display.contains(&format!("http://{}", plain_origin.addr)),
+        "407 Display must not leak redirected destination URL: {display}"
+    );
 }
 
 // ---------------------------------------------------------------------------
-// LOW 2: Non-canonical IPv4 normalization matches reqwest
+// Non-canonical IPv4 normalization matches reqwest
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1342,7 +1351,7 @@ async fn no_proxy_normalizes_non_canonical_ipv4_addresses() {
 }
 
 // ---------------------------------------------------------------------------
-// LOW 5: Wrapped errors carry sanitized URL (no query/userinfo)
+// Wrapped errors carry sanitized URL (no query/userinfo)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1396,7 +1405,7 @@ async fn wrapped_errors_include_sanitized_url_without_query_or_credentials() {
 }
 
 // ---------------------------------------------------------------------------
-// LOW 6: Remaining 4 upstream TunnelError / SocksError messages
+// Upstream TunnelError and SocksError message classification
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1618,13 +1627,44 @@ async fn auth_special_chars_empty_values_and_socks5_oversize_credentials() {
         }
     });
 
-    // Special characters (`@`, `:`, `/`, `%`, `#`, space, non-ASCII UTF-8) and empty values.
+    // Special characters (`@`, `:`, `/`, `%`, `#`, space, non-ASCII UTF-8),
+    // percent-hex sequences (`%41`, `%25`, `%`, `%%`, `%zz`), and empty values.
     let cases = [
         AuthCase {
             user: "u@s:e/r%# 名",
             pass: "p@s:s/w%# 密",
             expected_http: Some("u@s:e/r%# 名:p@s:s/w%# 密"),
             expected_socks: Some(("u@s:e/r%# 名", "p@s:s/w%# 密")),
+        },
+        AuthCase {
+            user: "p%41",
+            pass: "p%41",
+            expected_http: Some("p%41:p%41"),
+            expected_socks: Some(("p%41", "p%41")),
+        },
+        AuthCase {
+            user: "100%25",
+            pass: "100%25",
+            expected_http: Some("100%25:100%25"),
+            expected_socks: Some(("100%25", "100%25")),
+        },
+        AuthCase {
+            user: "%",
+            pass: "%",
+            expected_http: Some("%:%"),
+            expected_socks: Some(("%", "%")),
+        },
+        AuthCase {
+            user: "%%",
+            pass: "%%",
+            expected_http: Some("%%:%%"),
+            expected_socks: Some(("%%", "%%")),
+        },
+        AuthCase {
+            user: "%zz",
+            pass: "%zz",
+            expected_http: Some("%zz:%zz"),
+            expected_socks: Some(("%zz", "%zz")),
         },
         AuthCase {
             user: "user",
@@ -1676,6 +1716,27 @@ async fn auth_special_chars_empty_values_and_socks5_oversize_credentials() {
         );
     }
 
+    // URL-embedded credentials in `from_url` continue to follow standard URL percent-decoding.
+    let http_url_cfg = ProxyConfig::from_url(format!("http://u%41:p%41@{http_addr}")).unwrap();
+    let (op, _) = op_for("http://origin.invalid", &http_url_cfg, None);
+    assert_eq!(op.read("/file").await.unwrap().to_bytes(), ORIGIN_BODY);
+    assert_eq!(
+        http_seen.lock().unwrap().pop().unwrap().as_deref(),
+        Some("uA:pA")
+    );
+
+    let socks_url_cfg = ProxyConfig::from_url(format!("socks5h://u%41:p%41@{socks_addr}")).unwrap();
+    let (op, _) = op_for("http://origin.invalid", &socks_url_cfg, None);
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::AuthFailed)
+    );
+    assert_eq!(
+        socks_seen.lock().unwrap().pop().unwrap(),
+        Some(("uA".to_string(), "pA".to_string()))
+    );
+
     // SOCKS5 credentials exceeding RFC 1929's 255-byte limit fail without
     // bypassing the proxy or leaking the password.
     let origin = spawn_http_origin(OriginBehavior::Ok).await;
@@ -1687,4 +1748,220 @@ async fn auth_special_chars_empty_values_and_socks5_oversize_credentials() {
         assert_no_password_leak(&long256, &err, &cfg, &layer);
     }
     assert_eq!(origin.connections.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Case-insensitive proxy schemes, apply() override, DNS, HttpRedirect, OS TCP timeout
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn accepts_uppercase_proxy_schemes_end_to_end() {
+    let origin = spawn_http_origin(OriginBehavior::Ok).await;
+    let http_proxy = spawn_http_proxy(HttpProxyMode::Allow).await;
+    let socks_proxy = spawn_socks5(Socks5Mode::Allow).await;
+    let endpoint = format!("http://{}", origin.addr);
+
+    for cfg in [
+        ProxyConfig::http(format!("HTTP://{}", http_proxy.addr)),
+        ProxyConfig::from_url(format!("HTTP://{}", http_proxy.addr)).unwrap(),
+    ] {
+        let (op, _) = op_for(&endpoint, &cfg, None);
+        assert_eq!(op.read("/file").await.unwrap().to_bytes(), ORIGIN_BODY);
+    }
+    assert_eq!(http_proxy.served.load(Ordering::SeqCst), 2);
+
+    let cfg = ProxyConfig::from_url(format!("SOCKS5H://{}", socks_proxy.addr)).unwrap();
+    let (op, _) = op_for(&endpoint, &cfg, None);
+    assert_eq!(op.read("/file").await.unwrap().to_bytes(), ORIGIN_BODY);
+    assert_eq!(socks_proxy.served.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn apply_replaces_preconfigured_proxy_on_client_builder() {
+    let origin = spawn_http_origin(OriginBehavior::Ok).await;
+    let decoy_proxy = spawn_http_proxy(HttpProxyMode::Allow).await;
+    let real_proxy = spawn_http_proxy(HttpProxyMode::Allow).await;
+
+    let builder = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{}", decoy_proxy.addr)).unwrap());
+    let client = ProxyConfig::http(real_proxy.addr.to_string())
+        .apply(builder)
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let body = client
+        .get(format!("http://{}/file", origin.addr))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, ORIGIN_BODY);
+    assert_eq!(real_proxy.served.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        decoy_proxy.served.load(Ordering::SeqCst),
+        0,
+        "apply() must replace pre-existing proxy on ClientBuilder"
+    );
+}
+
+#[tokio::test]
+async fn classifies_proxy_dns_failure_on_plaintext_http_target_as_unreachable() {
+    let cfg = ProxyConfig::http("nonexistent.invalid:8080");
+    let (op, _) = op_for("http://origin.invalid", &cfg, None);
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Unreachable),
+        "proxy DNS failure on plaintext HTTP target must be Unreachable: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn classifies_using_http_redirect_uri_while_reporting_original_url() {
+    let dead_proxy = dead_address().await;
+    let dead_origin = dead_address().await;
+    let auth_proxy = spawn_http_proxy(HttpProxyMode::RequireAuth).await;
+
+    // 1. Original URI would be proxied, but `HttpRedirect` points to a bypassed host -> NOT tagged.
+    let transport = ProxyConfig::http(dead_proxy.addr.to_string())
+        .no_proxy("127.0.0.1")
+        .build_transport()
+        .unwrap();
+    let mut req = http::Request::get("http://proxied.invalid/original")
+        .body(opendal::Buffer::new())
+        .unwrap();
+    req.extensions_mut().insert(opendal::HttpRedirect::new(
+        format!("http://{}/redirected", dead_origin.addr)
+            .parse()
+            .unwrap(),
+    ));
+    let err = transport.fetch(req).await.err().unwrap();
+    assert!(
+        proxy_error(&err).is_none(),
+        "HttpRedirect to bypassed dead origin must not be tagged as proxy error: {err:?}"
+    );
+
+    // 2. Original URI is in `no_proxy`, but `HttpRedirect` points to a proxied host ->
+    //    tagged Unreachable, while error URL reports sanitized original `req.uri()`.
+    let mut req = http::Request::get(
+        "http://alice:secret-pass@127.0.0.1:9999/original/key?X-Amz-Signature=sig",
+    )
+    .body(opendal::Buffer::new())
+    .unwrap();
+    req.extensions_mut().insert(opendal::HttpRedirect::new(
+        "http://proxied.invalid/secret-redirect-token/obj?token=xyz"
+            .parse()
+            .unwrap(),
+    ));
+    let err = transport.fetch(req).await.err().unwrap();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Unreachable),
+        "HttpRedirect to proxied host over dead proxy must be Unreachable: {err:?}"
+    );
+    let display = format!("{err}");
+    assert!(
+        display.contains("http://127.0.0.1:9999/original/key"),
+        "Display should contain sanitized original URL: {display}"
+    );
+    assert!(!display.contains("secret-redirect-token"));
+    assert!(!display.contains("secret-pass"));
+    assert!(!display.contains("X-Amz-Signature"));
+
+    // 3. Same for plaintext 407 via `HttpRedirect`: tagged AuthFailed, error URL is original `req.uri()`.
+    let auth_transport = ProxyConfig::http(auth_proxy.addr.to_string())
+        .no_proxy("127.0.0.1")
+        .build_transport()
+        .unwrap();
+    let mut req = http::Request::get(
+        "http://alice:secret-pass@127.0.0.1:9999/original/key?X-Amz-Signature=sig",
+    )
+    .body(opendal::Buffer::new())
+    .unwrap();
+    req.extensions_mut().insert(opendal::HttpRedirect::new(
+        "http://proxied.invalid/secret-redirect-token/obj"
+            .parse()
+            .unwrap(),
+    ));
+    let err = auth_transport.fetch(req).await.err().unwrap();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::AuthFailed),
+        "HttpRedirect to proxied host returning 407 must be AuthFailed: {err:?}"
+    );
+    let display = format!("{err}");
+    assert!(
+        display.contains("http://127.0.0.1:9999/original/key"),
+        "407 Display should contain sanitized original URL: {display}"
+    );
+    assert!(!display.contains("secret-redirect-token"));
+    assert!(!display.contains("secret-pass"));
+    assert!(!display.contains("X-Amz-Signature"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn classifies_os_tcp_connect_timeout_as_unreachable() {
+    use std::error::Error as StdError;
+    use tokio::net::TcpSocket;
+
+    // Bind a loopback listener with backlog 1 and fill its accept queue without
+    // calling `accept()`, so subsequent SYNs are dropped by the kernel and fail
+    // with OS `ETIMEDOUT` once `TCP_USER_TIMEOUT` expires (~1s).
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let _stalled_listener = socket.listen(1).unwrap();
+    let stalled_addr = _stalled_listener.local_addr().unwrap();
+
+    let mut fillers = Vec::new();
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(stalled_addr))
+            .await
+        {
+            Ok(Ok(stream)) => fillers.push(stream),
+            _ => break,
+        }
+    }
+    assert!(
+        !fillers.is_empty(),
+        "expected at least one connection to fill listen backlog"
+    );
+
+    let builder = reqwest::Client::builder().tcp_user_timeout(Duration::from_millis(500));
+    let layer = ProxyConfig::http(stalled_addr.to_string())
+        .build_layer_with(builder)
+        .unwrap();
+    let op = Operator::new(services::Http::default().endpoint("http://origin.invalid"))
+        .unwrap()
+        .layer(layer);
+
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Unreachable),
+        "OS TCP connect timeout to HTTP proxy must be Unreachable (not TimedOut): {err:?}"
+    );
+
+    // Confirm the underlying `reqwest::Error` actually hit an OS timeout
+    // (`is_timeout() == true`), exercising the branch that distinguishes OS TCP
+    // timeouts from `reqwest::ClientBuilder::connect_timeout`.
+    let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+    let mut saw_reqwest_timeout = false;
+    while let Some(source) = cur {
+        if let Some(req_err) = source.downcast_ref::<reqwest::Error>() {
+            if req_err.is_timeout() {
+                saw_reqwest_timeout = true;
+                break;
+            }
+        }
+        cur = source.source();
+    }
+    assert!(
+        saw_reqwest_timeout,
+        "expected underlying reqwest::Error::is_timeout() == true for OS ETIMEDOUT: {err:?}"
+    );
+    drop(fillers);
 }

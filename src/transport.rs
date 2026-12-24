@@ -107,6 +107,7 @@ fn sanitized_url(uri: &Uri) -> String {
 
 impl HttpTransport for ProxyTransport {
     async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+        let original_uri = req.uri().clone();
         let effective_uri = Self::effective_uri(&req);
 
         match self.inner.fetch(req).await {
@@ -129,7 +130,7 @@ impl HttpTransport for ProxyTransport {
                         ProxyErrorKind::AuthFailed.message(),
                     )
                     .with_operation("proxy::fetch")
-                    .with_context("url", sanitized_url(&final_uri))
+                    .with_context("url", sanitized_url(&original_uri))
                     .set_permanent()
                     .set_source(ProxyError::new(ProxyErrorKind::AuthFailed, None)));
                 }
@@ -153,7 +154,7 @@ impl HttpTransport for ProxyTransport {
                 let was_temporary = err.is_temporary();
                 let mut wrapped = Error::new(err.kind(), kind.message())
                     .with_operation("proxy::fetch")
-                    .with_context("url", sanitized_url(&effective_uri))
+                    .with_context("url", sanitized_url(&original_uri))
                     .set_source(ProxyError::new(kind, Some(Box::new(err))));
                 wrapped = match kind {
                     ProxyErrorKind::AuthFailed => wrapped.set_permanent(),

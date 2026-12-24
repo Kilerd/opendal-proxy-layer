@@ -203,7 +203,8 @@ impl ProxyConfig {
                 )
             })?;
 
-        let (protocol, remote_dns) = match scheme {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let (protocol, remote_dns) = match scheme_lower.as_str() {
             "http" => (Protocol::Http, true),
             "https" => (Protocol::Https, true),
             "socks5" => (Protocol::Socks5, false),
@@ -340,7 +341,8 @@ impl ProxyConfig {
                     .with_context("address", self.redacted_address())
             })?;
 
-        let scheme_kind = match scheme {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let scheme_kind = match scheme_lower.as_str() {
             "http" => ProxySchemeKind::PlainHttp,
             "https" => ProxySchemeKind::Https,
             "socks5" | "socks5h" => ProxySchemeKind::Socks,
@@ -378,8 +380,10 @@ impl ProxyConfig {
         }
 
         if let Some((username, password)) = &self.auth {
-            if parsed.set_username(username).is_err()
-                || parsed.set_password(Some(password)).is_err()
+            let username = escape_percent(username);
+            let password = escape_percent(password);
+            if parsed.set_username(&username).is_err()
+                || parsed.set_password(Some(&password)).is_err()
             {
                 return Err(
                     Error::new(ErrorKind::ConfigInvalid, "invalid proxy address")
@@ -420,7 +424,9 @@ impl ProxyConfig {
                 .set_source(err)
         })?;
         if let Some((username, password)) = &self.auth {
-            proxy = proxy.basic_auth(username, password);
+            let username = escape_percent(username);
+            let password = escape_percent(password);
+            proxy = proxy.basic_auth(&username, &password);
         }
         if let Some(no_proxy) = &self.no_proxy {
             proxy = proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy));
@@ -431,9 +437,12 @@ impl ProxyConfig {
     /// Apply this proxy (and any timeouts) onto an existing [`reqwest::ClientBuilder`].
     ///
     /// Replaces any proxy previously configured on `builder` (and disables
-    /// automatic system/environment proxies) so traffic always follows this
-    /// config. If you are building an OpenDAL transport or layer and want
-    /// [`proxy_error`] classification preserved, prefer
+    /// automatic system/environment proxies) so traffic follows this config,
+    /// except when `builder` is explicitly configured with a local transport
+    /// (`unix_socket` on Unix or `windows_named_pipe` on Windows), which
+    /// `reqwest` routes to directly without using any proxy. If you are
+    /// building an OpenDAL transport or layer and want [`proxy_error`]
+    /// classification preserved, prefer
     /// [`build_layer_with`](Self::build_layer_with) or
     /// [`build_transport_with`](Self::build_transport_with).
     pub fn apply(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
@@ -511,6 +520,13 @@ impl ProxyConfig {
     pub fn build_layer(&self) -> Result<ProxyLayer> {
         self.build_layer_with(reqwest::Client::builder())
     }
+}
+
+/// Escape literal `%` so `reqwest::Proxy::basic_auth` (which stores
+/// credentials in a `url::Url` and percent-decodes them on the wire)
+/// transmits `%XX` sequences verbatim rather than decoding them.
+fn escape_percent(value: &str) -> String {
+    value.replace('%', "%25")
 }
 
 /// Redacts the proxy credentials so they never leak into logs.
@@ -624,10 +640,28 @@ mod tests {
             "https://127.0.0.1:8443",
             "socks5://127.0.0.1:1080",
             "socks5h://127.0.0.1:1080",
+            "HTTP://127.0.0.1:8080",
+            "Https://127.0.0.1:8443",
+            "SOCKS5://127.0.0.1:1080",
+            "Socks5H://127.0.0.1:1080",
         ] {
             let cfg = ProxyConfig::from_url(url).unwrap();
             assert_eq!(cfg.proxy_url(), url);
+            assert!(cfg.build_layer().is_ok(), "failed to build layer for {url}");
         }
+    }
+
+    #[test]
+    fn uppercase_scheme_in_protocol_constructors_is_accepted() {
+        assert!(ProxyConfig::http("HTTP://127.0.0.1:8080")
+            .build_layer()
+            .is_ok());
+        assert!(ProxyConfig::socks5("SOCKS5H://127.0.0.1:1080")
+            .build_layer()
+            .is_ok());
+        let err = ProxyConfig::from_url("SOCKS://127.0.0.1:1080").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
+        assert!(format!("{err}").contains("socks5h"));
     }
 
     #[test]
