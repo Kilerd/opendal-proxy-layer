@@ -1506,3 +1506,185 @@ async fn classifies_remaining_upstream_tunnel_and_socks5_error_messages() {
     );
     assert!(format!("{err:?}").contains("host address is more than 255 characters"));
 }
+
+// ---------------------------------------------------------------------------
+// Auth credential edge cases: special chars, empty values, SOCKS5 > 255 bytes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn auth_special_chars_empty_values_and_socks5_oversize_credentials() {
+    use base64::Engine;
+    use std::sync::Mutex;
+
+    // Recording HTTP proxy: returns 200 with ORIGIN_BODY and logs decoded Basic auth.
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let hs = http_seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = http_listener.accept().await {
+            let hs = hs.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if c.read_exact(&mut b).await.is_err() {
+                        return;
+                    }
+                    head.push(b[0]);
+                }
+                let txt = String::from_utf8_lossy(&head);
+                let auth = txt
+                    .split("\r\n")
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("proxy-authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .map(|v| {
+                        let b64 = v.strip_prefix("Basic ").unwrap_or(&v);
+                        let raw = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .unwrap();
+                        String::from_utf8_lossy(&raw).to_string()
+                    });
+                hs.lock().unwrap().push(auth);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    ORIGIN_BODY.len(),
+                    ORIGIN_BODY
+                );
+                let _ = c.write_all(resp.as_bytes()).await;
+                let _ = c.flush().await;
+            });
+        }
+    });
+
+    type SocksAuthRecord = Option<(String, String)>;
+    struct AuthCase<'a> {
+        user: &'a str,
+        pass: &'a str,
+        expected_http: Option<&'a str>,
+        expected_socks: Option<(&'a str, &'a str)>,
+    }
+
+    // Recording SOCKS5 proxy: logs negotiated username/password (or None if 0x02 not offered).
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_addr = socks_listener.local_addr().unwrap();
+    let socks_seen: Arc<Mutex<Vec<SocksAuthRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let ss = socks_seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = socks_listener.accept().await {
+            let ss = ss.clone();
+            tokio::spawn(async move {
+                let mut h = [0u8; 2];
+                if c.read_exact(&mut h).await.is_err() {
+                    return;
+                }
+                let mut methods = vec![0u8; h[1] as usize];
+                if c.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                if !methods.contains(&0x02) {
+                    ss.lock().unwrap().push(None);
+                    let _ = c.write_all(&[0x05, 0xFF]).await;
+                    let _ = c.flush().await;
+                    return;
+                }
+                let _ = c.write_all(&[0x05, 0x02]).await;
+                let mut ah = [0u8; 2];
+                if c.read_exact(&mut ah).await.is_err() {
+                    return;
+                }
+                let mut u = vec![0u8; ah[1] as usize];
+                if c.read_exact(&mut u).await.is_err() {
+                    return;
+                }
+                let mut pl = [0u8; 1];
+                if c.read_exact(&mut pl).await.is_err() {
+                    return;
+                }
+                let mut p = vec![0u8; pl[0] as usize];
+                if c.read_exact(&mut p).await.is_err() {
+                    return;
+                }
+                ss.lock().unwrap().push(Some((
+                    String::from_utf8_lossy(&u).to_string(),
+                    String::from_utf8_lossy(&p).to_string(),
+                )));
+                let _ = c.write_all(&[0x01, 0x01]).await;
+                let _ = c.flush().await;
+            });
+        }
+    });
+
+    // Special characters (`@`, `:`, `/`, `%`, `#`, space, non-ASCII UTF-8) and empty values.
+    let cases = [
+        AuthCase {
+            user: "u@s:e/r%# 名",
+            pass: "p@s:s/w%# 密",
+            expected_http: Some("u@s:e/r%# 名:p@s:s/w%# 密"),
+            expected_socks: Some(("u@s:e/r%# 名", "p@s:s/w%# 密")),
+        },
+        AuthCase {
+            user: "user",
+            pass: "",
+            expected_http: Some("user:"),
+            expected_socks: Some(("user", "")),
+        },
+        AuthCase {
+            user: "",
+            pass: "secret",
+            expected_http: Some(":secret"),
+            expected_socks: Some(("", "secret")),
+        },
+        AuthCase {
+            user: "",
+            pass: "",
+            expected_http: None,
+            expected_socks: None,
+        },
+    ];
+
+    for case in &cases {
+        let http_cfg = ProxyConfig::http(http_addr.to_string()).with_auth(case.user, case.pass);
+        let (op, _) = op_for("http://origin.invalid", &http_cfg, None);
+        assert_eq!(op.read("/file").await.unwrap().to_bytes(), ORIGIN_BODY);
+        assert_eq!(
+            http_seen.lock().unwrap().pop().unwrap().as_deref(),
+            case.expected_http,
+            "HTTP auth mismatch for ({:?}, {:?})",
+            case.user,
+            case.pass
+        );
+
+        let socks_cfg = ProxyConfig::socks5(socks_addr.to_string()).with_auth(case.user, case.pass);
+        let (op, _) = op_for("http://origin.invalid", &socks_cfg, None);
+        let err = op.read("/file").await.unwrap_err();
+        assert_eq!(
+            proxy_error(&err).map(ProxyError::kind),
+            Some(ProxyErrorKind::AuthFailed)
+        );
+        let got = socks_seen.lock().unwrap().pop().unwrap();
+        let expected = case
+            .expected_socks
+            .map(|(u, p)| (u.to_string(), p.to_string()));
+        assert_eq!(
+            got, expected,
+            "SOCKS5 auth mismatch for ({:?}, {:?})",
+            case.user, case.pass
+        );
+    }
+
+    // SOCKS5 credentials exceeding RFC 1929's 255-byte limit fail without
+    // bypassing the proxy or leaking the password.
+    let origin = spawn_http_origin(OriginBehavior::Ok).await;
+    let long256 = "p".repeat(256);
+    for (u, p) in [(long256.as_str(), "ok"), ("ok", long256.as_str())] {
+        let cfg = ProxyConfig::socks5(socks_addr.to_string()).with_auth(u, p);
+        let (op, layer) = op_for(&format!("http://{}", origin.addr), &cfg, None);
+        let err = op.read("/file").await.unwrap_err();
+        assert_no_password_leak(&long256, &err, &cfg, &layer);
+    }
+    assert_eq!(origin.connections.load(Ordering::SeqCst), 0);
+}

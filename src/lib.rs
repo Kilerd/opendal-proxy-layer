@@ -413,12 +413,15 @@ impl ProxyConfig {
 
     /// Build the [`reqwest::Proxy`] described by this config.
     fn proxy(&self) -> Result<(reqwest::Proxy, ProxySchemeKind)> {
-        let (parsed, scheme_kind) = self.validated_proxy_url()?;
-        let mut proxy = reqwest::Proxy::all(parsed).map_err(|err| {
+        let (_, scheme_kind) = self.validated_proxy_url()?;
+        let mut proxy = reqwest::Proxy::all(self.proxy_url()).map_err(|err| {
             Error::new(ErrorKind::ConfigInvalid, "invalid proxy address")
                 .with_context("address", self.redacted_address())
                 .set_source(err)
         })?;
+        if let Some((username, password)) = &self.auth {
+            proxy = proxy.basic_auth(username, password);
+        }
         if let Some(no_proxy) = &self.no_proxy {
             proxy = proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy));
         }
