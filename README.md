@@ -82,12 +82,12 @@ single reqwest:
 
 ## Versions
 
-Targets `opendal-core = 0.58` (MSRV 1.91), and works with the `opendal` facade at the same version.
+Targets `opendal-core = 0.59` (MSRV 1.91), and works with the `opendal` facade at the same version.
 
 OpenDAL moved this seam more than once, so for the record: up to 0.53 a proxy could only be set per
 service builder; 0.54 introduced `HttpClientLayer`; 0.58 removed it in favour of the `HttpTransport`
-model, where a layer implements `Layer::apply_context` to swap the transport. This crate implements
-the 0.58 model.
+model, where a layer implements `Layer::apply_context` to swap the transport, and 0.59 keeps the
+same `HttpTransport` model. This crate implements that model.
 
 ## Testing
 
@@ -96,11 +96,12 @@ cargo test
 ```
 
 The integration test `tests/proxy_e2e.rs` starts a minimal SOCKS5 server and a minimal HTTP proxy
-alongside an origin HTTP server. It verifies that traffic really goes through the proxy, that
-authentication is negotiated correctly for both protocols (including credentials taken from a URL),
-and that an unreachable proxy makes the request fail — that is, there is no silent fallback to a
-direct connection. Those tests build the operator through the `opendal` facade, which also proves a
-layer written against `opendal-core` is accepted there.
+alongside origin HTTP and HTTPS servers. It verifies that traffic goes through the proxy (including
+HTTP `CONNECT` tunneling for HTTPS targets), that authentication is negotiated and rejected
+correctly for both protocols (including credentials from URL userinfo and `with_auth` overrides,
+without leaking passwords in errors or `Debug` output), and that an unreachable proxy fails without
+falling back to a direct connection. Those tests build the operator through the `opendal` facade,
+which also proves a layer written against `opendal-core` is accepted there.
 
 ## License
 
