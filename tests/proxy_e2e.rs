@@ -16,8 +16,6 @@ use std::time::SystemTime;
 
 use opendal::services;
 use opendal::Operator;
-use opendal_core::HttpTransporter;
-use opendal_http_transport_reqwest::ReqwestTransport;
 use opendal_proxy_layer::ProxyConfig;
 use opendal_proxy_layer::ProxyLayer;
 use rcgen::BasicConstraints;
@@ -235,19 +233,16 @@ fn http_operator(endpoint: std::net::SocketAddr, config: ProxyConfig) -> Operato
 }
 
 /// Builds an HTTPS operator that trusts the ephemeral test CA via
-/// [`ProxyConfig::apply`] and `reqwest::ClientBuilder::add_root_certificate`.
+/// [`ProxyConfig::build_layer_with`] and `reqwest::ClientBuilder::add_root_certificate`.
 fn https_operator(
     endpoint: std::net::SocketAddr,
     config: &ProxyConfig,
     ca_pem: &str,
 ) -> (Operator, ProxyLayer) {
     let cert = reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap();
-    let client = config
-        .apply(reqwest::Client::builder().add_root_certificate(cert))
-        .unwrap()
-        .build()
+    let layer = config
+        .build_layer_with(reqwest::Client::builder().add_root_certificate(cert))
         .unwrap();
-    let layer = ProxyLayer::new(HttpTransporter::new(ReqwestTransport::new(client)));
     let op = Operator::new(services::Http::default().endpoint(&format!("https://{endpoint}")))
         .unwrap()
         .layer(layer.clone());
