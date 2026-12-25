@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Start real proxy daemons (squid, dante) and run `tests/real_proxies.rs`
-# against both `rustls` and `native-tls`.
+# Start real proxy daemons (tinyproxy, squid, dante) and run
+# `tests/real_proxies.rs` against both `rustls` and `native-tls`.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONF_DIR="$REPO_ROOT/tests/real_proxies"
 
+TINYPROXY_PORT="${TINYPROXY_PORT:-18881}"
+TINYPROXY_AUTH_PORT="${TINYPROXY_AUTH_PORT:-18882}"
 SQUID_HTTP_PORT="${SQUID_HTTP_PORT:-13128}"
 SQUID_AUTH_HTTP_PORT="${SQUID_AUTH_HTTP_PORT:-13129}"
 SQUID_HTTPS_PORT="${SQUID_HTTPS_PORT:-13443}"
@@ -13,6 +15,8 @@ SQUID_AUTH_HTTPS_PORT="${SQUID_AUTH_HTTPS_PORT:-13444}"
 DANTE_PORT="${DANTE_PORT:-11081}"
 DANTE_AUTH_PORT="${DANTE_AUTH_PORT:-11082}"
 
+TINYPROXY_USER="tpuser"
+TINYPROXY_PASS="tp-real-secret-991"
 SQUID_USER="squser"
 SQUID_PASS="sq-real-secret-992"
 DANTE_USER="oplproxytest"
@@ -26,7 +30,7 @@ else
   EFFECTIVE_USER_LINE=""
 fi
 
-for cmd in squid danted openssl htpasswd python3 cargo; do
+for cmd in tinyproxy squid danted openssl htpasswd python3 cargo; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "missing required command: $cmd" >&2
     exit 1
@@ -71,6 +75,10 @@ render_template() {
   sed \
     -e "s|@RUNTIME_DIR@|$RUNTIME_DIR|g" \
     -e "s|@EFFECTIVE_USER_LINE@|$EFFECTIVE_USER_LINE|g" \
+    -e "s|@TINYPROXY_PORT@|$TINYPROXY_PORT|g" \
+    -e "s|@TINYPROXY_AUTH_PORT@|$TINYPROXY_AUTH_PORT|g" \
+    -e "s|@TINYPROXY_USER@|$TINYPROXY_USER|g" \
+    -e "s|@TINYPROXY_PASS@|$TINYPROXY_PASS|g" \
     -e "s|@SQUID_HTTP_PORT@|$SQUID_HTTP_PORT|g" \
     -e "s|@SQUID_AUTH_HTTP_PORT@|$SQUID_AUTH_HTTP_PORT|g" \
     -e "s|@SQUID_HTTPS_PORT@|$SQUID_HTTPS_PORT|g" \
@@ -80,7 +88,22 @@ render_template() {
     "$src" > "$dst"
 }
 
-# 1. Generate ephemeral CA and TLS certificate for squid https_port.
+# 1. Start tinyproxy (open + filter, and BasicAuth).
+cp "$CONF_DIR/tinyproxy.filter" "$RUNTIME_DIR/tinyproxy.filter"
+render_template "$CONF_DIR/tinyproxy.conf.in" "$RUNTIME_DIR/tinyproxy.conf"
+render_template "$CONF_DIR/tinyproxy-auth.conf.in" "$RUNTIME_DIR/tinyproxy-auth.conf"
+touch "$RUNTIME_DIR/tinyproxy.log" "$RUNTIME_DIR/tinyproxy-auth.log"
+chmod 666 "$RUNTIME_DIR/tinyproxy.log" "$RUNTIME_DIR/tinyproxy-auth.log"
+
+nohup tinyproxy -d -c "$RUNTIME_DIR/tinyproxy.conf" >"$RUNTIME_DIR/tinyproxy.stdout" 2>&1 </dev/null &
+PIDS+=("$!")
+nohup tinyproxy -d -c "$RUNTIME_DIR/tinyproxy-auth.conf" >"$RUNTIME_DIR/tinyproxy-auth.stdout" 2>&1 </dev/null &
+PIDS+=("$!")
+
+wait_for_port "$TINYPROXY_PORT" "tinyproxy open"
+wait_for_port "$TINYPROXY_AUTH_PORT" "tinyproxy auth"
+
+# 2. Generate ephemeral CA and TLS certificate for squid https_port.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
   -keyout "$RUNTIME_DIR/ca.key" -out "$RUNTIME_DIR/ca.crt" \
   -subj "/CN=RealProxyTestCA" \
@@ -106,7 +129,7 @@ htpasswd -nbB "$SQUID_USER" "$SQUID_PASS" > "$RUNTIME_DIR/squid.passwd"
 chmod -R a+rX "$RUNTIME_DIR"
 chmod 777 "$RUNTIME_DIR"
 
-# 2. Start squid-openssl (HTTP open/auth + HTTPS open/auth).
+# 3. Start squid-openssl (HTTP open/auth + HTTPS open/auth).
 render_template "$CONF_DIR/squid.conf.in" "$RUNTIME_DIR/squid.conf"
 touch "$RUNTIME_DIR/squid-access.log" "$RUNTIME_DIR/squid-cache.log"
 chmod 666 "$RUNTIME_DIR/squid-access.log" "$RUNTIME_DIR/squid-cache.log"
@@ -118,13 +141,13 @@ wait_for_port "$SQUID_AUTH_HTTP_PORT" "squid auth http"
 wait_for_port "$SQUID_HTTPS_PORT" "squid https"
 wait_for_port "$SQUID_AUTH_HTTPS_PORT" "squid auth https"
 
-# 3. Ensure system user exists for Dante SOCKS5 username authentication.
+# 4. Ensure system user exists for Dante SOCKS5 username authentication.
 if ! id "$DANTE_USER" >/dev/null 2>&1; then
   $SUDO useradd -M -s /usr/sbin/nologin "$DANTE_USER"
 fi
 printf '%s:%s\n' "$DANTE_USER" "$DANTE_PASS" | $SUDO chpasswd
 
-# 4. Start Dante SOCKS5 (open + auth).
+# 5. Start Dante SOCKS5 (open + auth).
 render_template "$CONF_DIR/dante-noauth.conf.in" "$RUNTIME_DIR/dante-noauth.conf"
 render_template "$CONF_DIR/dante-auth.conf.in" "$RUNTIME_DIR/dante-auth.conf"
 touch "$RUNTIME_DIR/dante-noauth.log" "$RUNTIME_DIR/dante-auth.log"
@@ -137,6 +160,13 @@ PIDS+=("$!")
 
 wait_for_port "$DANTE_PORT" "dante open"
 wait_for_port "$DANTE_AUTH_PORT" "dante auth"
+
+export REAL_PROXY_TINYPROXY="127.0.0.1:$TINYPROXY_PORT"
+export REAL_PROXY_TINYPROXY_AUTH="127.0.0.1:$TINYPROXY_AUTH_PORT"
+export REAL_PROXY_TINYPROXY_USER="$TINYPROXY_USER"
+export REAL_PROXY_TINYPROXY_PASS="$TINYPROXY_PASS"
+export REAL_PROXY_TINYPROXY_LOG="$RUNTIME_DIR/tinyproxy.log"
+export REAL_PROXY_TINYPROXY_AUTH_LOG="$RUNTIME_DIR/tinyproxy-auth.log"
 
 export REAL_PROXY_SQUID_HTTP="127.0.0.1:$SQUID_HTTP_PORT"
 export REAL_PROXY_SQUID_AUTH_HTTP="127.0.0.1:$SQUID_AUTH_HTTP_PORT"

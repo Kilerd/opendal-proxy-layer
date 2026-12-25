@@ -214,6 +214,12 @@ without leaking passwords in errors or `Debug` output), and that an unreachable 
 falling back to a direct connection. Those tests build the operator through the `opendal` facade,
 which also proves a layer written against `opendal-core` is accepted there.
 
+CI also runs `tests/real_proxies.rs` (skipped by default `cargo test`) on Linux against real
+`tinyproxy`, `squid` (HTTP and `https://` proxy), and `dante` (SOCKS5) daemons under both `rustls`
+and `native-tls`, covering S3 read/write/list, 64 MiB transfers, `no_proxy`, and error
+classification. On Linux with `tinyproxy`, `squid-openssl`, `dante-server`, and `apache2-utils`
+installed, run `./scripts/run-real-proxy-tests.sh`.
+
 ## License
 
 Apache-2.0

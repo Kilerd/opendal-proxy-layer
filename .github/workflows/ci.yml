@@ -77,3 +77,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check against the declared rust-version
         run: cargo check --all-targets
+
+  real-proxies:
+    name: Real proxies (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install real proxy daemons
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tinyproxy \
+            squid-openssl \
+            dante-server \
+            apache2-utils
+          sudo systemctl stop tinyproxy squid danted || true
+      - name: Run real-proxy integration tests
+        run: ./scripts/run-real-proxy-tests.sh

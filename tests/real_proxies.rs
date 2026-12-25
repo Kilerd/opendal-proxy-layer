@@ -1,5 +1,5 @@
-//! Integration tests against real proxy daemons (`squid`, `dante`, and
-//! `tinyproxy` when configured).
+//! Integration tests against real proxy daemons (`tinyproxy`, `squid`, and
+//! `dante`).
 //!
 //! All tests in this file are `#[ignore]` so `cargo test` stays hermetic and
 //! fast. Run them with `scripts/run-real-proxy-tests.sh` (or in CI via
@@ -1335,18 +1335,217 @@ async fn dante_socks5_read_write_list_64mib_and_errors() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. `no_proxy` exclusion list against real proxies
+// 4. Tinyproxy (open + filter, BasicAuth, CRUD + 64 MiB + errors)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires real proxy daemons; run via scripts/run-real-proxy-tests.sh"]
+async fn tinyproxy_http_proxy_read_write_list_64mib_and_errors() {
+    let tp_open = require_env("REAL_PROXY_TINYPROXY");
+    let tp_auth = require_env("REAL_PROXY_TINYPROXY_AUTH");
+    let tp_user = require_env("REAL_PROXY_TINYPROXY_USER");
+    let tp_pass = require_env("REAL_PROXY_TINYPROXY_PASS");
+    let tp_log = require_env("REAL_PROXY_TINYPROXY_LOG");
+    let tp_auth_log = require_env("REAL_PROXY_TINYPROXY_AUTH_LOG");
+
+    let wrong_pass = "wrong-tinyproxy-secret-666";
+    let secrets = [tp_pass.as_str(), wrong_pass];
+
+    let http_origin = spawn_s3_http().await;
+    let https_origin = spawn_s3_https().await;
+    let http_ep = format!("http://{}", http_origin.addr);
+    let https_ep = format!("https://{}", https_origin.addr);
+    let origin_ca = https_origin.ca_pem.as_deref().unwrap().as_bytes();
+
+    // Open tinyproxy -> HTTP & HTTPS origins.
+    let cfg_open = ProxyConfig::http(&tp_open);
+    exercise_s3_crud(
+        &http_origin,
+        &http_ep,
+        &cfg_open,
+        &[],
+        "tinyproxy-open-http",
+        PROXY_OUTGOING_IP,
+    )
+    .await;
+    assert_log_contains(&tp_log, "tinyproxy-open-http/alpha.txt").await;
+
+    exercise_s3_crud(
+        &https_origin,
+        &https_ep,
+        &cfg_open,
+        &[origin_ca],
+        "tinyproxy-open-https",
+        PROXY_OUTGOING_IP,
+    )
+    .await;
+    assert_log_contains(&tp_log, &format!("CONNECT {}", https_origin.addr)).await;
+
+    // Authenticated tinyproxy -> HTTP & HTTPS origins.
+    let cfg_auth = ProxyConfig::http(&tp_auth).with_auth(&tp_user, &tp_pass);
+    exercise_s3_crud(
+        &http_origin,
+        &http_ep,
+        &cfg_auth,
+        &[],
+        "tinyproxy-auth-http",
+        PROXY_OUTGOING_IP,
+    )
+    .await;
+    assert_log_contains(&tp_auth_log, "tinyproxy-auth-http/alpha.txt").await;
+
+    exercise_s3_crud(
+        &https_origin,
+        &https_ep,
+        &cfg_auth,
+        &[origin_ca],
+        "tinyproxy-auth-https",
+        PROXY_OUTGOING_IP,
+    )
+    .await;
+    assert_log_contains(&tp_auth_log, &format!("CONNECT {}", https_origin.addr)).await;
+
+    // 64 MiB upload + download + SHA-256 verification over authenticated tinyproxy HTTPS CONNECT.
+    exercise_64mib_transfer(
+        &https_origin,
+        &https_ep,
+        &cfg_auth,
+        &[origin_ca],
+        "tinyproxy-64mib-https.bin",
+        4,
+    )
+    .await;
+
+    let dead_proxy = dead_address().await;
+    let dead_target = dead_address().await;
+
+    // 1. Proxy not running -> Unreachable (temporary).
+    let cfg_dead = ProxyConfig::http(dead_proxy.addr.to_string()).with_auth(&tp_user, wrong_pass);
+    let (op, layer) = build_http_operator(&http_ep, &cfg_dead, &[]);
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Unreachable),
+        "dead tinyproxy must classify as Unreachable: {err:?}"
+    );
+    assert!(err.is_temporary());
+    assert_no_secrets(&secrets, &err, &cfg_dead, &layer);
+
+    // 2. Wrong & missing credentials -> AuthFailed (permanent).
+    for cfg in [
+        ProxyConfig::http(&tp_auth).with_auth(&tp_user, wrong_pass),
+        ProxyConfig::http(&tp_auth),
+    ] {
+        for (ep, cas) in [
+            (http_ep.as_str(), &[][..]),
+            (https_ep.as_str(), &[origin_ca][..]),
+        ] {
+            let (op, layer) = build_http_operator(ep, &cfg, cas);
+            let err = op.read("/file").await.unwrap_err();
+            assert_eq!(
+                proxy_error(&err).map(ProxyError::kind),
+                Some(ProxyErrorKind::AuthFailed),
+                "tinyproxy bad/missing auth on {ep} must classify as AuthFailed: {err:?}"
+            );
+            assert!(err.is_permanent());
+            assert_no_secrets(&secrets, &err, &cfg, &layer);
+        }
+    }
+
+    // 3. Tinyproxy Filter rule (`blocked.realproxy.invalid`):
+    //    - HTTPS CONNECT -> tinyproxy returns 403 -> Rejected.
+    //    - Plaintext HTTP -> tinyproxy returns 403 -> untagged (documented).
+    let (op, layer) = build_http_operator("https://blocked.realproxy.invalid", &cfg_open, &[]);
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Rejected),
+        "tinyproxy filter block on HTTPS CONNECT must classify as Rejected: {err:?}"
+    );
+    assert_no_secrets(&secrets, &err, &cfg_open, &layer);
+
+    let (op, layer) = build_http_operator("http://blocked.realproxy.invalid", &cfg_open, &[]);
+    let err = op.read("/file").await.unwrap_err();
+    assert!(
+        proxy_error(&err).is_none(),
+        "tinyproxy filter 403 on plaintext HTTP must stay untagged: {err:?}"
+    );
+    assert_no_secrets(&secrets, &err, &cfg_open, &layer);
+
+    // 4. Tinyproxy cannot reach target (dead port):
+    //    - HTTPS CONNECT -> tinyproxy returns 500/502 -> Rejected.
+    //    - Plaintext HTTP -> tinyproxy returns 500/502 -> untagged (documented).
+    let (op, layer) = build_http_operator(&format!("https://{}", dead_target.addr), &cfg_open, &[]);
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::Rejected),
+        "tinyproxy unreachable target on HTTPS CONNECT must classify as Rejected: {err:?}"
+    );
+    assert_no_secrets(&secrets, &err, &cfg_open, &layer);
+
+    let (op, layer) = build_http_operator(&format!("http://{}", dead_target.addr), &cfg_open, &[]);
+    let err = op.read("/file").await.unwrap_err();
+    assert!(
+        proxy_error(&err).is_none(),
+        "tinyproxy unreachable target on plaintext HTTP must stay untagged: {err:?}"
+    );
+    assert_no_secrets(&secrets, &err, &cfg_open, &layer);
+
+    // 5. Connect timeout through tinyproxy -> TimedOut.
+    let stalled = spawn_stalled_tls_origin().await;
+    let timeout_cfg = ProxyConfig::http(&tp_open).connect_timeout(Duration::from_millis(250));
+    let (op, layer) = build_http_operator(&format!("https://{stalled}"), &timeout_cfg, &[]);
+    let err = op.read("/file").await.unwrap_err();
+    assert_eq!(
+        proxy_error(&err).map(ProxyError::kind),
+        Some(ProxyErrorKind::TimedOut),
+        "stalled TLS connect through tinyproxy must classify as TimedOut: {err:?}"
+    );
+    assert!(err.is_temporary());
+    assert_no_secrets(&secrets, &err, &timeout_cfg, &layer);
+}
+
+// ---------------------------------------------------------------------------
+// 5. `no_proxy` exclusion list against real proxies
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "requires real proxy daemons; run via scripts/run-real-proxy-tests.sh"]
 async fn real_proxies_no_proxy_bypasses_matching_and_proxies_non_matching() {
+    let tp_open = require_env("REAL_PROXY_TINYPROXY");
+    let tp_log = require_env("REAL_PROXY_TINYPROXY_LOG");
     let squid_http = require_env("REAL_PROXY_SQUID_HTTP");
     let squid_log = require_env("REAL_PROXY_SQUID_LOG");
     let dante_open = require_env("REAL_PROXY_DANTE");
 
     let origin = spawn_s3_http().await;
     let ep = format!("http://{}", origin.addr);
+
+    // Tinyproxy: matching `no_proxy` bypasses, non-matching still routes through tinyproxy.
+    let tp_bypass = ProxyConfig::http(&tp_open).no_proxy("127.0.0.1");
+    exercise_s3_crud(
+        &origin,
+        &ep,
+        &tp_bypass,
+        &[],
+        "noproxy-bypass-tinyproxy-unique",
+        DIRECT_LOCAL_IP,
+    )
+    .await;
+    assert_log_not_contains(&tp_log, "noproxy-bypass-tinyproxy-unique");
+
+    let tp_miss = ProxyConfig::http(&tp_open).no_proxy("127.0.0.3");
+    exercise_s3_crud(
+        &origin,
+        &ep,
+        &tp_miss,
+        &[],
+        "noproxy-miss-tinyproxy-unique",
+        PROXY_OUTGOING_IP,
+    )
+    .await;
+    assert_log_contains(&tp_log, "noproxy-miss-tinyproxy-unique/alpha.txt").await;
 
     // Matching `no_proxy("127.0.0.1")` bypasses Squid (origin sees 127.0.0.1, not in Squid log).
     let squid_bypass = ProxyConfig::http(&squid_http).no_proxy("127.0.0.1");

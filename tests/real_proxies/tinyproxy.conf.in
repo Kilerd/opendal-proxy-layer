@@ -1,0 +1,10 @@
+Listen 127.0.0.1
+Port @TINYPROXY_PORT@
+Bind 127.0.0.2
+Timeout 60
+LogFile "@RUNTIME_DIR@/tinyproxy.log"
+LogLevel Info
+MaxClients 32
+Allow 127.0.0.1
+Filter "@RUNTIME_DIR@/tinyproxy.filter"
+FilterDefaultDeny No
