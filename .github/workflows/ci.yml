@@ -89,10 +89,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            tinyproxy \
+            apache2 \
             squid-openssl \
             dante-server \
             apache2-utils
-          sudo systemctl stop tinyproxy squid danted || true
+          sudo systemctl stop apache2 squid danted || true
       - name: Run real-proxy integration tests
         run: ./scripts/run-real-proxy-tests.sh

@@ -1,0 +1,55 @@
+ServerRoot /etc/apache2
+ServerName localhost
+DefaultRuntimeDir @RUNTIME_DIR@
+PidFile @RUNTIME_DIR@/apache2.pid
+ErrorLog @RUNTIME_DIR@/apache2-error.log
+LogLevel warn
+@APACHE_USER_GROUP_LINES@
+
+LoadModule mpm_event_module /usr/lib/apache2/modules/mod_mpm_event.so
+LoadModule authn_core_module /usr/lib/apache2/modules/mod_authn_core.so
+LoadModule authn_file_module /usr/lib/apache2/modules/mod_authn_file.so
+LoadModule authz_core_module /usr/lib/apache2/modules/mod_authz_core.so
+LoadModule authz_user_module /usr/lib/apache2/modules/mod_authz_user.so
+LoadModule authz_host_module /usr/lib/apache2/modules/mod_authz_host.so
+LoadModule auth_basic_module /usr/lib/apache2/modules/mod_auth_basic.so
+LoadModule proxy_module /usr/lib/apache2/modules/mod_proxy.so
+LoadModule proxy_http_module /usr/lib/apache2/modules/mod_proxy_http.so
+LoadModule proxy_connect_module /usr/lib/apache2/modules/mod_proxy_connect.so
+
+LogFormat "%h %l %u %t \"%r\" %>s %b" proxycommon
+CustomLog @RUNTIME_DIR@/apache2-access.log proxycommon
+
+Listen 127.0.0.1:@APACHE_PORT@
+Listen 127.0.0.1:@APACHE_AUTH_PORT@
+
+ProxyTimeout 60
+
+<VirtualHost 127.0.0.1:@APACHE_PORT@>
+    ProxyRequests On
+    ProxyVia On
+    ProxySourceAddress 127.0.0.2
+    AllowCONNECT 443 1024-65535
+
+    <Proxy "*">
+        Require ip 127.0.0.1
+    </Proxy>
+
+    <ProxyMatch "^(https?://)?blocked\.realproxy\.invalid(:[0-9]+)?(/.*)?$">
+        Require all denied
+    </ProxyMatch>
+</VirtualHost>
+
+<VirtualHost 127.0.0.1:@APACHE_AUTH_PORT@>
+    ProxyRequests On
+    ProxyVia On
+    ProxySourceAddress 127.0.0.2
+    AllowCONNECT 443 1024-65535
+
+    <Proxy "*">
+        AuthType Basic
+        AuthName "OpenDALProxyTest"
+        AuthUserFile @RUNTIME_DIR@/apache2.passwd
+        Require valid-user
+    </Proxy>
+</VirtualHost>

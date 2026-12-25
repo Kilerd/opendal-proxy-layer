@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Start real proxy daemons (tinyproxy, squid, dante) and run
-# `tests/real_proxies.rs` against both `rustls` and `native-tls`.
+# Start real proxy daemons (apache2 mod_proxy, squid-openssl, dante-server) and
+# run `tests/real_proxies.rs` against both `rustls` and `native-tls`.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONF_DIR="$REPO_ROOT/tests/real_proxies"
 
-TINYPROXY_PORT="${TINYPROXY_PORT:-18881}"
-TINYPROXY_AUTH_PORT="${TINYPROXY_AUTH_PORT:-18882}"
+APACHE_PORT="${APACHE_PORT:-18881}"
+APACHE_AUTH_PORT="${APACHE_AUTH_PORT:-18882}"
 SQUID_HTTP_PORT="${SQUID_HTTP_PORT:-13128}"
 SQUID_AUTH_HTTP_PORT="${SQUID_AUTH_HTTP_PORT:-13129}"
 SQUID_HTTPS_PORT="${SQUID_HTTPS_PORT:-13443}"
@@ -15,8 +15,8 @@ SQUID_AUTH_HTTPS_PORT="${SQUID_AUTH_HTTPS_PORT:-13444}"
 DANTE_PORT="${DANTE_PORT:-11081}"
 DANTE_AUTH_PORT="${DANTE_AUTH_PORT:-11082}"
 
-TINYPROXY_USER="tpuser"
-TINYPROXY_PASS="tp-real-secret-991"
+APACHE_USER="apuser"
+APACHE_PASS="ap-real-secret-991"
 SQUID_USER="squser"
 SQUID_PASS="sq-real-secret-992"
 DANTE_USER="oplproxytest"
@@ -25,12 +25,14 @@ DANTE_PASS="dt-real-secret-993"
 if [ "$(id -u)" -eq 0 ]; then
   SUDO=""
   EFFECTIVE_USER_LINE="cache_effective_user proxy"
+  APACHE_USER_GROUP_LINES="User www-data\nGroup www-data"
 else
   SUDO="sudo"
   EFFECTIVE_USER_LINE=""
+  APACHE_USER_GROUP_LINES=""
 fi
 
-for cmd in tinyproxy squid danted openssl htpasswd python3 cargo; do
+for cmd in apache2 squid danted openssl htpasswd python3 cargo; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "missing required command: $cmd" >&2
     exit 1
@@ -39,11 +41,6 @@ done
 
 RUNTIME_DIR="$(mktemp -d /tmp/opl-real-proxies.XXXXXX)"
 chmod 777 "$RUNTIME_DIR"
-# Ubuntu's default AppArmor profile for tinyproxy restricts config files to
-# /etc/tinyproxy/** and log files to /var/log/tinyproxy/**.
-TP_RUN_ID="opl-test-$$"
-TP_CONF_DIR="/etc/tinyproxy"
-TP_LOG_DIR="/var/log/tinyproxy"
 PIDS=()
 
 cleanup() {
@@ -53,16 +50,12 @@ cleanup() {
       $SUDO kill "$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
     fi
   done
-  if [ -f "$RUNTIME_DIR/squid.pid" ]; then
-    $SUDO kill "$(cat "$RUNTIME_DIR/squid.pid")" 2>/dev/null || kill "$(cat "$RUNTIME_DIR/squid.pid")" 2>/dev/null || true
-  fi
+  for pf in "$RUNTIME_DIR/apache2.pid" "$RUNTIME_DIR/squid.pid"; do
+    if [ -f "$pf" ]; then
+      $SUDO kill "$(cat "$pf")" 2>/dev/null || kill "$(cat "$pf")" 2>/dev/null || true
+    fi
+  done
   sleep 0.2
-  $SUDO rm -f \
-    "$TP_CONF_DIR/$TP_RUN_ID.conf" \
-    "$TP_CONF_DIR/$TP_RUN_ID-auth.conf" \
-    "$TP_CONF_DIR/$TP_RUN_ID.filter" \
-    "$TP_LOG_DIR/$TP_RUN_ID.log" \
-    "$TP_LOG_DIR/$TP_RUN_ID-auth.log" 2>/dev/null || true
   $SUDO rm -rf "$RUNTIME_DIR" 2>/dev/null || rm -rf "$RUNTIME_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -70,7 +63,7 @@ trap cleanup EXIT
 wait_for_port() {
   local port="$1"
   local name="$2"
-  local diag_file="${3:-}"
+  shift 2
   for _ in $(seq 1 50); do
     if python3 -c "import socket; s = socket.create_connection(('127.0.0.1', $port), 0.5); s.close()" 2>/dev/null; then
       return 0
@@ -78,10 +71,12 @@ wait_for_port() {
     sleep 0.2
   done
   echo "timed out waiting for $name on 127.0.0.1:$port" >&2
-  if [ -n "$diag_file" ] && [ -f "$diag_file" ]; then
-    echo "--- $diag_file ---" >&2
-    cat "$diag_file" >&2
-  fi
+  for diag_file in "$@"; do
+    if [ -n "$diag_file" ] && [ -s "$diag_file" ]; then
+      echo "--- $diag_file ---" >&2
+      cat "$diag_file" >&2
+    fi
+  done
   return 1
 }
 
@@ -90,14 +85,10 @@ render_template() {
   local dst="$2"
   sed \
     -e "s|@RUNTIME_DIR@|$RUNTIME_DIR|g" \
-    -e "s|@TP_CONF_DIR@|$TP_CONF_DIR|g" \
-    -e "s|@TP_LOG_DIR@|$TP_LOG_DIR|g" \
-    -e "s|@TP_RUN_ID@|$TP_RUN_ID|g" \
     -e "s|@EFFECTIVE_USER_LINE@|$EFFECTIVE_USER_LINE|g" \
-    -e "s|@TINYPROXY_PORT@|$TINYPROXY_PORT|g" \
-    -e "s|@TINYPROXY_AUTH_PORT@|$TINYPROXY_AUTH_PORT|g" \
-    -e "s|@TINYPROXY_USER@|$TINYPROXY_USER|g" \
-    -e "s|@TINYPROXY_PASS@|$TINYPROXY_PASS|g" \
+    -e "s|@APACHE_USER_GROUP_LINES@|$APACHE_USER_GROUP_LINES|g" \
+    -e "s|@APACHE_PORT@|$APACHE_PORT|g" \
+    -e "s|@APACHE_AUTH_PORT@|$APACHE_AUTH_PORT|g" \
     -e "s|@SQUID_HTTP_PORT@|$SQUID_HTTP_PORT|g" \
     -e "s|@SQUID_AUTH_HTTP_PORT@|$SQUID_AUTH_HTTP_PORT|g" \
     -e "s|@SQUID_HTTPS_PORT@|$SQUID_HTTPS_PORT|g" \
@@ -107,24 +98,18 @@ render_template() {
     "$src" > "$dst"
 }
 
-# 1. Start tinyproxy (open + filter, and BasicAuth) using AppArmor-permitted paths.
-$SUDO mkdir -p "$TP_CONF_DIR" "$TP_LOG_DIR"
-render_template "$CONF_DIR/tinyproxy.conf.in" "$RUNTIME_DIR/tinyproxy.conf"
-render_template "$CONF_DIR/tinyproxy-auth.conf.in" "$RUNTIME_DIR/tinyproxy-auth.conf"
-$SUDO cp "$CONF_DIR/tinyproxy.filter" "$TP_CONF_DIR/$TP_RUN_ID.filter"
-$SUDO cp "$RUNTIME_DIR/tinyproxy.conf" "$TP_CONF_DIR/$TP_RUN_ID.conf"
-$SUDO cp "$RUNTIME_DIR/tinyproxy-auth.conf" "$TP_CONF_DIR/$TP_RUN_ID-auth.conf"
-$SUDO chmod 644 "$TP_CONF_DIR/$TP_RUN_ID.filter" "$TP_CONF_DIR/$TP_RUN_ID.conf" "$TP_CONF_DIR/$TP_RUN_ID-auth.conf"
-$SUDO touch "$TP_LOG_DIR/$TP_RUN_ID.log" "$TP_LOG_DIR/$TP_RUN_ID-auth.log"
-$SUDO chmod 666 "$TP_LOG_DIR/$TP_RUN_ID.log" "$TP_LOG_DIR/$TP_RUN_ID-auth.log"
+# 1. Start Apache mod_proxy (open + ProxyMatch rule block, and BasicAuth).
+htpasswd -nbB "$APACHE_USER" "$APACHE_PASS" > "$RUNTIME_DIR/apache2.passwd"
+render_template "$CONF_DIR/apache2.conf.in" "$RUNTIME_DIR/apache2.conf"
+touch "$RUNTIME_DIR/apache2-access.log" "$RUNTIME_DIR/apache2-error.log"
+chmod 666 "$RUNTIME_DIR/apache2-access.log" "$RUNTIME_DIR/apache2-error.log"
+chmod 644 "$RUNTIME_DIR/apache2.passwd" "$RUNTIME_DIR/apache2.conf"
 
-nohup tinyproxy -d -c "$TP_CONF_DIR/$TP_RUN_ID.conf" >"$RUNTIME_DIR/tinyproxy.stdout" 2>&1 </dev/null &
-PIDS+=("$!")
-nohup tinyproxy -d -c "$TP_CONF_DIR/$TP_RUN_ID-auth.conf" >"$RUNTIME_DIR/tinyproxy-auth.stdout" 2>&1 </dev/null &
+nohup apache2 -DFOREGROUND -f "$RUNTIME_DIR/apache2.conf" >"$RUNTIME_DIR/apache2.stdout" 2>&1 </dev/null &
 PIDS+=("$!")
 
-wait_for_port "$TINYPROXY_PORT" "tinyproxy open" "$RUNTIME_DIR/tinyproxy.stdout"
-wait_for_port "$TINYPROXY_AUTH_PORT" "tinyproxy auth" "$RUNTIME_DIR/tinyproxy-auth.stdout"
+wait_for_port "$APACHE_PORT" "apache2 open" "$RUNTIME_DIR/apache2.stdout" "$RUNTIME_DIR/apache2-error.log"
+wait_for_port "$APACHE_AUTH_PORT" "apache2 auth" "$RUNTIME_DIR/apache2.stdout" "$RUNTIME_DIR/apache2-error.log"
 
 # 2. Generate ephemeral CA and TLS certificate for squid https_port.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
@@ -184,12 +169,11 @@ PIDS+=("$!")
 wait_for_port "$DANTE_PORT" "dante open" "$RUNTIME_DIR/dante-noauth.log"
 wait_for_port "$DANTE_AUTH_PORT" "dante auth" "$RUNTIME_DIR/dante-auth.log"
 
-export REAL_PROXY_TINYPROXY="127.0.0.1:$TINYPROXY_PORT"
-export REAL_PROXY_TINYPROXY_AUTH="127.0.0.1:$TINYPROXY_AUTH_PORT"
-export REAL_PROXY_TINYPROXY_USER="$TINYPROXY_USER"
-export REAL_PROXY_TINYPROXY_PASS="$TINYPROXY_PASS"
-export REAL_PROXY_TINYPROXY_LOG="$TP_LOG_DIR/$TP_RUN_ID.log"
-export REAL_PROXY_TINYPROXY_AUTH_LOG="$TP_LOG_DIR/$TP_RUN_ID-auth.log"
+export REAL_PROXY_APACHE="127.0.0.1:$APACHE_PORT"
+export REAL_PROXY_APACHE_AUTH="127.0.0.1:$APACHE_AUTH_PORT"
+export REAL_PROXY_APACHE_USER="$APACHE_USER"
+export REAL_PROXY_APACHE_PASS="$APACHE_PASS"
+export REAL_PROXY_APACHE_LOG="$RUNTIME_DIR/apache2-access.log"
 
 export REAL_PROXY_SQUID_HTTP="127.0.0.1:$SQUID_HTTP_PORT"
 export REAL_PROXY_SQUID_AUTH_HTTP="127.0.0.1:$SQUID_AUTH_HTTP_PORT"
