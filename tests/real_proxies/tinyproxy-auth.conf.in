@@ -2,7 +2,7 @@ Listen 127.0.0.1
 Port @TINYPROXY_AUTH_PORT@
 Bind 127.0.0.2
 Timeout 60
-LogFile "@RUNTIME_DIR@/tinyproxy-auth.log"
+LogFile "@TP_LOG_DIR@/@TP_RUN_ID@-auth.log"
 LogLevel Info
 MaxClients 32
 Allow 127.0.0.1

@@ -39,6 +39,11 @@ done
 
 RUNTIME_DIR="$(mktemp -d /tmp/opl-real-proxies.XXXXXX)"
 chmod 777 "$RUNTIME_DIR"
+# Ubuntu's default AppArmor profile for tinyproxy restricts config files to
+# /etc/tinyproxy/** and log files to /var/log/tinyproxy/**.
+TP_RUN_ID="opl-test-$$"
+TP_CONF_DIR="/etc/tinyproxy"
+TP_LOG_DIR="/var/log/tinyproxy"
 PIDS=()
 
 cleanup() {
@@ -52,6 +57,12 @@ cleanup() {
     $SUDO kill "$(cat "$RUNTIME_DIR/squid.pid")" 2>/dev/null || kill "$(cat "$RUNTIME_DIR/squid.pid")" 2>/dev/null || true
   fi
   sleep 0.2
+  $SUDO rm -f \
+    "$TP_CONF_DIR/$TP_RUN_ID.conf" \
+    "$TP_CONF_DIR/$TP_RUN_ID-auth.conf" \
+    "$TP_CONF_DIR/$TP_RUN_ID.filter" \
+    "$TP_LOG_DIR/$TP_RUN_ID.log" \
+    "$TP_LOG_DIR/$TP_RUN_ID-auth.log" 2>/dev/null || true
   $SUDO rm -rf "$RUNTIME_DIR" 2>/dev/null || rm -rf "$RUNTIME_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -59,6 +70,7 @@ trap cleanup EXIT
 wait_for_port() {
   local port="$1"
   local name="$2"
+  local diag_file="${3:-}"
   for _ in $(seq 1 50); do
     if python3 -c "import socket; s = socket.create_connection(('127.0.0.1', $port), 0.5); s.close()" 2>/dev/null; then
       return 0
@@ -66,6 +78,10 @@ wait_for_port() {
     sleep 0.2
   done
   echo "timed out waiting for $name on 127.0.0.1:$port" >&2
+  if [ -n "$diag_file" ] && [ -f "$diag_file" ]; then
+    echo "--- $diag_file ---" >&2
+    cat "$diag_file" >&2
+  fi
   return 1
 }
 
@@ -74,6 +90,9 @@ render_template() {
   local dst="$2"
   sed \
     -e "s|@RUNTIME_DIR@|$RUNTIME_DIR|g" \
+    -e "s|@TP_CONF_DIR@|$TP_CONF_DIR|g" \
+    -e "s|@TP_LOG_DIR@|$TP_LOG_DIR|g" \
+    -e "s|@TP_RUN_ID@|$TP_RUN_ID|g" \
     -e "s|@EFFECTIVE_USER_LINE@|$EFFECTIVE_USER_LINE|g" \
     -e "s|@TINYPROXY_PORT@|$TINYPROXY_PORT|g" \
     -e "s|@TINYPROXY_AUTH_PORT@|$TINYPROXY_AUTH_PORT|g" \
@@ -88,20 +107,24 @@ render_template() {
     "$src" > "$dst"
 }
 
-# 1. Start tinyproxy (open + filter, and BasicAuth).
-cp "$CONF_DIR/tinyproxy.filter" "$RUNTIME_DIR/tinyproxy.filter"
+# 1. Start tinyproxy (open + filter, and BasicAuth) using AppArmor-permitted paths.
+$SUDO mkdir -p "$TP_CONF_DIR" "$TP_LOG_DIR"
 render_template "$CONF_DIR/tinyproxy.conf.in" "$RUNTIME_DIR/tinyproxy.conf"
 render_template "$CONF_DIR/tinyproxy-auth.conf.in" "$RUNTIME_DIR/tinyproxy-auth.conf"
-touch "$RUNTIME_DIR/tinyproxy.log" "$RUNTIME_DIR/tinyproxy-auth.log"
-chmod 666 "$RUNTIME_DIR/tinyproxy.log" "$RUNTIME_DIR/tinyproxy-auth.log"
+$SUDO cp "$CONF_DIR/tinyproxy.filter" "$TP_CONF_DIR/$TP_RUN_ID.filter"
+$SUDO cp "$RUNTIME_DIR/tinyproxy.conf" "$TP_CONF_DIR/$TP_RUN_ID.conf"
+$SUDO cp "$RUNTIME_DIR/tinyproxy-auth.conf" "$TP_CONF_DIR/$TP_RUN_ID-auth.conf"
+$SUDO chmod 644 "$TP_CONF_DIR/$TP_RUN_ID.filter" "$TP_CONF_DIR/$TP_RUN_ID.conf" "$TP_CONF_DIR/$TP_RUN_ID-auth.conf"
+$SUDO touch "$TP_LOG_DIR/$TP_RUN_ID.log" "$TP_LOG_DIR/$TP_RUN_ID-auth.log"
+$SUDO chmod 666 "$TP_LOG_DIR/$TP_RUN_ID.log" "$TP_LOG_DIR/$TP_RUN_ID-auth.log"
 
-nohup tinyproxy -d -c "$RUNTIME_DIR/tinyproxy.conf" >"$RUNTIME_DIR/tinyproxy.stdout" 2>&1 </dev/null &
+nohup tinyproxy -d -c "$TP_CONF_DIR/$TP_RUN_ID.conf" >"$RUNTIME_DIR/tinyproxy.stdout" 2>&1 </dev/null &
 PIDS+=("$!")
-nohup tinyproxy -d -c "$RUNTIME_DIR/tinyproxy-auth.conf" >"$RUNTIME_DIR/tinyproxy-auth.stdout" 2>&1 </dev/null &
+nohup tinyproxy -d -c "$TP_CONF_DIR/$TP_RUN_ID-auth.conf" >"$RUNTIME_DIR/tinyproxy-auth.stdout" 2>&1 </dev/null &
 PIDS+=("$!")
 
-wait_for_port "$TINYPROXY_PORT" "tinyproxy open"
-wait_for_port "$TINYPROXY_AUTH_PORT" "tinyproxy auth"
+wait_for_port "$TINYPROXY_PORT" "tinyproxy open" "$RUNTIME_DIR/tinyproxy.stdout"
+wait_for_port "$TINYPROXY_AUTH_PORT" "tinyproxy auth" "$RUNTIME_DIR/tinyproxy-auth.stdout"
 
 # 2. Generate ephemeral CA and TLS certificate for squid https_port.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
@@ -136,10 +159,10 @@ chmod 666 "$RUNTIME_DIR/squid-access.log" "$RUNTIME_DIR/squid-cache.log"
 nohup squid -N -f "$RUNTIME_DIR/squid.conf" >"$RUNTIME_DIR/squid.stdout" 2>&1 </dev/null &
 PIDS+=("$!")
 
-wait_for_port "$SQUID_HTTP_PORT" "squid http"
-wait_for_port "$SQUID_AUTH_HTTP_PORT" "squid auth http"
-wait_for_port "$SQUID_HTTPS_PORT" "squid https"
-wait_for_port "$SQUID_AUTH_HTTPS_PORT" "squid auth https"
+wait_for_port "$SQUID_HTTP_PORT" "squid http" "$RUNTIME_DIR/squid-cache.log"
+wait_for_port "$SQUID_AUTH_HTTP_PORT" "squid auth http" "$RUNTIME_DIR/squid-cache.log"
+wait_for_port "$SQUID_HTTPS_PORT" "squid https" "$RUNTIME_DIR/squid-cache.log"
+wait_for_port "$SQUID_AUTH_HTTPS_PORT" "squid auth https" "$RUNTIME_DIR/squid-cache.log"
 
 # 4. Ensure system user exists for Dante SOCKS5 username authentication.
 if ! id "$DANTE_USER" >/dev/null 2>&1; then
@@ -158,15 +181,15 @@ PIDS+=("$!")
 nohup $SUDO danted -f "$RUNTIME_DIR/dante-auth.conf" >"$RUNTIME_DIR/dante-auth.stdout" 2>&1 </dev/null &
 PIDS+=("$!")
 
-wait_for_port "$DANTE_PORT" "dante open"
-wait_for_port "$DANTE_AUTH_PORT" "dante auth"
+wait_for_port "$DANTE_PORT" "dante open" "$RUNTIME_DIR/dante-noauth.log"
+wait_for_port "$DANTE_AUTH_PORT" "dante auth" "$RUNTIME_DIR/dante-auth.log"
 
 export REAL_PROXY_TINYPROXY="127.0.0.1:$TINYPROXY_PORT"
 export REAL_PROXY_TINYPROXY_AUTH="127.0.0.1:$TINYPROXY_AUTH_PORT"
 export REAL_PROXY_TINYPROXY_USER="$TINYPROXY_USER"
 export REAL_PROXY_TINYPROXY_PASS="$TINYPROXY_PASS"
-export REAL_PROXY_TINYPROXY_LOG="$RUNTIME_DIR/tinyproxy.log"
-export REAL_PROXY_TINYPROXY_AUTH_LOG="$RUNTIME_DIR/tinyproxy-auth.log"
+export REAL_PROXY_TINYPROXY_LOG="$TP_LOG_DIR/$TP_RUN_ID.log"
+export REAL_PROXY_TINYPROXY_AUTH_LOG="$TP_LOG_DIR/$TP_RUN_ID-auth.log"
 
 export REAL_PROXY_SQUID_HTTP="127.0.0.1:$SQUID_HTTP_PORT"
 export REAL_PROXY_SQUID_AUTH_HTTP="127.0.0.1:$SQUID_AUTH_HTTP_PORT"
