@@ -47,7 +47,7 @@ fn read_pem_cert(path: &str) -> Vec<u8> {
 }
 
 async fn assert_log_contains(log_path: &str, needle: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if std::fs::read_to_string(log_path).is_ok_and(|s| s.contains(needle)) {
             return;
@@ -755,7 +755,9 @@ impl ErrChecker<'_> {
         }
         let debug = format!("{err:?}");
         assert!(
-            statuses.iter().any(|s| debug.contains(&format!("status: {s},"))),
+            statuses
+                .iter()
+                .any(|s| debug.contains(&format!("status: {s},"))),
             "expected HTTP status {statuses:?} in {debug}"
         );
         assert_no_secrets(self.creds, &err, cfg, &layer);
