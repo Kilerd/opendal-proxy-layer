@@ -1,0 +1,30 @@
+pid_filename @RUNTIME_DIR@/squid.pid
+@EFFECTIVE_USER_LINE@
+http_port 127.0.0.1:@SQUID_HTTP_PORT@ name=open_http
+http_port 127.0.0.1:@SQUID_AUTH_HTTP_PORT@ name=auth_http
+https_port 127.0.0.1:@SQUID_HTTPS_PORT@ name=open_https tls-cert=@RUNTIME_DIR@/squid.crt tls-key=@RUNTIME_DIR@/squid.key
+https_port 127.0.0.1:@SQUID_AUTH_HTTPS_PORT@ name=auth_https tls-cert=@RUNTIME_DIR@/squid.crt tls-key=@RUNTIME_DIR@/squid.key
+
+auth_param basic program /usr/lib/squid/basic_ncsa_auth @RUNTIME_DIR@/squid.passwd
+auth_param basic children 5 startup=2 idle=1
+auth_param basic realm OpenDALProxyTest
+auth_param basic casesensitive on
+acl authenticated proxy_auth REQUIRED
+
+acl open_ports myportname open_http open_https
+acl auth_ports myportname auth_http auth_https
+acl blocked_dst dst 127.0.0.99/32
+acl localnet src 127.0.0.1/32
+
+http_access deny blocked_dst
+http_access allow open_ports localnet
+http_access allow auth_ports localnet authenticated
+http_access deny all
+
+tcp_outgoing_address 127.0.0.2
+request_body_max_size 128 MB
+cache deny all
+buffered_logs off
+access_log stdio:@RUNTIME_DIR@/squid-access.log
+cache_log @RUNTIME_DIR@/squid-cache.log
+coredump_dir @RUNTIME_DIR@
