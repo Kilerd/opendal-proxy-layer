@@ -3,8 +3,7 @@ internal: 127.0.0.1 port = @DANTE_PORT@
 external: 127.0.0.2
 clientmethod: none
 socksmethod: none
-user.privileged: root
-user.unprivileged: nobody
+@DANTE_NOAUTH_USER_LINES@
 
 client pass {
     from: 127.0.0.1/32 to: 0.0.0.0/0

@@ -35,7 +35,7 @@ ProxyTimeout 60
         Require ip 127.0.0.1
     </Proxy>
 
-    <ProxyMatch "^(https?://)?blocked\.realproxy\.invalid(:[0-9]+)?(/.*)?$">
+    <ProxyMatch "^(https?://)?127\.0\.0\.99(:[0-9]+)?(/.*)?$">
         Require all denied
     </ProxyMatch>
 </VirtualHost>

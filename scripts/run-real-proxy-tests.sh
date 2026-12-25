@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Start real proxy daemons (apache2 mod_proxy, squid-openssl, dante-server) and
 # run `tests/real_proxies.rs` against both `rustls` and `native-tls`.
+#
+# All passwords are generated randomly per run. Dante SOCKS5 username/password
+# auth requires a system account on Linux, so that test only runs when CI=true
+# (or when REAL_PROXY_ALLOW_TEMP_USER=1 is explicitly set); the temporary
+# non-login account is randomly named and always removed on exit.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,23 +20,6 @@ SQUID_AUTH_HTTPS_PORT="${SQUID_AUTH_HTTPS_PORT:-13444}"
 DANTE_PORT="${DANTE_PORT:-11081}"
 DANTE_AUTH_PORT="${DANTE_AUTH_PORT:-11082}"
 
-APACHE_USER="apuser"
-APACHE_PASS="ap-real-secret-991"
-SQUID_USER="squser"
-SQUID_PASS="sq-real-secret-992"
-DANTE_USER="oplproxytest"
-DANTE_PASS="dt-real-secret-993"
-
-if [ "$(id -u)" -eq 0 ]; then
-  SUDO=""
-  EFFECTIVE_USER_LINE="cache_effective_user proxy"
-  APACHE_USER_GROUP_LINES="User www-data\nGroup www-data"
-else
-  SUDO="sudo"
-  EFFECTIVE_USER_LINE=""
-  APACHE_USER_GROUP_LINES=""
-fi
-
 for cmd in apache2 squid danted openssl htpasswd python3 cargo; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "missing required command: $cmd" >&2
@@ -39,24 +27,50 @@ for cmd in apache2 squid danted openssl htpasswd python3 cargo; do
   fi
 done
 
+APACHE_USER="apuser"
+APACHE_PASS="$(openssl rand -hex 16)"
+SQUID_USER="squser"
+SQUID_PASS="$(openssl rand -hex 16)"
+
+RUN_DANTE_AUTH=0
+if [ "${CI:-}" = "true" ] || [ "${REAL_PROXY_ALLOW_TEMP_USER:-}" = "1" ]; then
+  RUN_DANTE_AUTH=1
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+  SUDO=""
+  EFFECTIVE_USER_LINE="cache_effective_user proxy"
+  APACHE_USER_GROUP_LINES="User www-data\nGroup www-data"
+  DANTE_NOAUTH_USER_LINES="user.privileged: root\nuser.unprivileged: nobody"
+else
+  SUDO="sudo"
+  EFFECTIVE_USER_LINE=""
+  APACHE_USER_GROUP_LINES=""
+  DANTE_NOAUTH_USER_LINES="user.unprivileged: $(id -un)"
+fi
+
 RUNTIME_DIR="$(mktemp -d /tmp/opl-real-proxies.XXXXXX)"
 chmod 777 "$RUNTIME_DIR"
 PIDS=()
+CREATED_DANTE_USER=""
 
 cleanup() {
   set +e
   for pid in "${PIDS[@]}"; do
     if [ -n "$pid" ]; then
-      $SUDO kill "$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+      kill "$pid" 2>/dev/null || { [ "$RUN_DANTE_AUTH" -eq 1 ] && $SUDO kill "$pid" 2>/dev/null; } || true
     fi
   done
   for pf in "$RUNTIME_DIR/apache2.pid" "$RUNTIME_DIR/squid.pid"; do
     if [ -f "$pf" ]; then
-      $SUDO kill "$(cat "$pf")" 2>/dev/null || kill "$(cat "$pf")" 2>/dev/null || true
+      kill "$(cat "$pf")" 2>/dev/null || { [ "$RUN_DANTE_AUTH" -eq 1 ] && $SUDO kill "$(cat "$pf")" 2>/dev/null; } || true
     fi
   done
   sleep 0.2
-  $SUDO rm -rf "$RUNTIME_DIR" 2>/dev/null || rm -rf "$RUNTIME_DIR" 2>/dev/null || true
+  if [ -n "$CREATED_DANTE_USER" ]; then
+    $SUDO userdel "$CREATED_DANTE_USER" 2>/dev/null || true
+  fi
+  rm -rf "$RUNTIME_DIR" 2>/dev/null || { [ "$RUN_DANTE_AUTH" -eq 1 ] && $SUDO rm -rf "$RUNTIME_DIR" 2>/dev/null; } || true
 }
 trap cleanup EXIT
 
@@ -87,6 +101,7 @@ render_template() {
     -e "s|@RUNTIME_DIR@|$RUNTIME_DIR|g" \
     -e "s|@EFFECTIVE_USER_LINE@|$EFFECTIVE_USER_LINE|g" \
     -e "s|@APACHE_USER_GROUP_LINES@|$APACHE_USER_GROUP_LINES|g" \
+    -e "s|@DANTE_NOAUTH_USER_LINES@|$DANTE_NOAUTH_USER_LINES|g" \
     -e "s|@APACHE_PORT@|$APACHE_PORT|g" \
     -e "s|@APACHE_AUTH_PORT@|$APACHE_AUTH_PORT|g" \
     -e "s|@SQUID_HTTP_PORT@|$SQUID_HTTP_PORT|g" \
@@ -96,6 +111,27 @@ render_template() {
     -e "s|@DANTE_PORT@|$DANTE_PORT|g" \
     -e "s|@DANTE_AUTH_PORT@|$DANTE_AUTH_PORT|g" \
     "$src" > "$dst"
+}
+
+run_cargo_real_proxies() {
+  local label="$1"
+  local expected_passed="$2"
+  shift 2
+  local out_file="$RUNTIME_DIR/cargo-$label.out"
+
+  echo "=== Running real-proxy integration tests ($label) ==="
+  set +e
+  "$@" 2>&1 | tee "$out_file"
+  local status="${PIPESTATUS[0]}"
+  set -e
+  if [ "$status" -ne 0 ]; then
+    return "$status"
+  fi
+  if ! grep -q "test result: ok\. ${expected_passed} passed; 0 failed;" "$out_file"; then
+    echo "expected ${expected_passed} passed tests in $label run, got:" >&2
+    grep "test result:" "$out_file" >&2 || true
+    return 1
+  fi
 }
 
 # 1. Start Apache mod_proxy (open + ProxyMatch rule block, and BasicAuth).
@@ -144,30 +180,50 @@ chmod 666 "$RUNTIME_DIR/squid-access.log" "$RUNTIME_DIR/squid-cache.log"
 nohup squid -N -f "$RUNTIME_DIR/squid.conf" >"$RUNTIME_DIR/squid.stdout" 2>&1 </dev/null &
 PIDS+=("$!")
 
-wait_for_port "$SQUID_HTTP_PORT" "squid http" "$RUNTIME_DIR/squid-cache.log"
-wait_for_port "$SQUID_AUTH_HTTP_PORT" "squid auth http" "$RUNTIME_DIR/squid-cache.log"
-wait_for_port "$SQUID_HTTPS_PORT" "squid https" "$RUNTIME_DIR/squid-cache.log"
-wait_for_port "$SQUID_AUTH_HTTPS_PORT" "squid auth https" "$RUNTIME_DIR/squid-cache.log"
+wait_for_port "$SQUID_HTTP_PORT" "squid http" "$RUNTIME_DIR/squid.stdout" "$RUNTIME_DIR/squid-cache.log"
+wait_for_port "$SQUID_AUTH_HTTP_PORT" "squid auth http" "$RUNTIME_DIR/squid.stdout" "$RUNTIME_DIR/squid-cache.log"
+wait_for_port "$SQUID_HTTPS_PORT" "squid https" "$RUNTIME_DIR/squid.stdout" "$RUNTIME_DIR/squid-cache.log"
+wait_for_port "$SQUID_AUTH_HTTPS_PORT" "squid auth https" "$RUNTIME_DIR/squid.stdout" "$RUNTIME_DIR/squid-cache.log"
 
-# 4. Ensure system user exists for Dante SOCKS5 username authentication.
-if ! id "$DANTE_USER" >/dev/null 2>&1; then
-  $SUDO useradd -M -s /usr/sbin/nologin "$DANTE_USER"
-fi
-printf '%s:%s\n' "$DANTE_USER" "$DANTE_PASS" | $SUDO chpasswd
-
-# 5. Start Dante SOCKS5 (open + auth).
+# 4. Start Dante SOCKS5 (open; no system user or sudo required).
 render_template "$CONF_DIR/dante-noauth.conf.in" "$RUNTIME_DIR/dante-noauth.conf"
-render_template "$CONF_DIR/dante-auth.conf.in" "$RUNTIME_DIR/dante-auth.conf"
-touch "$RUNTIME_DIR/dante-noauth.log" "$RUNTIME_DIR/dante-auth.log"
-chmod 666 "$RUNTIME_DIR/dante-noauth.log" "$RUNTIME_DIR/dante-auth.log"
-
-nohup $SUDO danted -f "$RUNTIME_DIR/dante-noauth.conf" >"$RUNTIME_DIR/dante-noauth.stdout" 2>&1 </dev/null &
+touch "$RUNTIME_DIR/dante-noauth.log"
+chmod 666 "$RUNTIME_DIR/dante-noauth.log"
+nohup danted -f "$RUNTIME_DIR/dante-noauth.conf" >"$RUNTIME_DIR/dante-noauth.stdout" 2>&1 </dev/null &
 PIDS+=("$!")
-nohup $SUDO danted -f "$RUNTIME_DIR/dante-auth.conf" >"$RUNTIME_DIR/dante-auth.stdout" 2>&1 </dev/null &
-PIDS+=("$!")
+wait_for_port "$DANTE_PORT" "dante open" "$RUNTIME_DIR/dante-noauth.stdout" "$RUNTIME_DIR/dante-noauth.log"
 
-wait_for_port "$DANTE_PORT" "dante open" "$RUNTIME_DIR/dante-noauth.log"
-wait_for_port "$DANTE_AUTH_PORT" "dante auth" "$RUNTIME_DIR/dante-auth.log"
+# 5. Start Dante SOCKS5 username-auth ONLY in CI (or explicit local opt-in),
+#    using a fresh randomly named non-login account removed on exit.
+TEST_FILTER_ARGS=()
+EXPECTED_TESTS=5
+if [ "$RUN_DANTE_AUTH" -eq 1 ]; then
+  DANTE_USER="opltest-$(openssl rand -hex 4)"
+  DANTE_PASS="$(openssl rand -hex 16)"
+  if id "$DANTE_USER" >/dev/null 2>&1; then
+    echo "refusing to modify pre-existing system account: $DANTE_USER" >&2
+    exit 1
+  fi
+  $SUDO useradd --no-create-home --shell /usr/sbin/nologin "$DANTE_USER"
+  CREATED_DANTE_USER="$DANTE_USER"
+  printf '%s:%s\n' "$DANTE_USER" "$DANTE_PASS" | $SUDO chpasswd
+
+  render_template "$CONF_DIR/dante-auth.conf.in" "$RUNTIME_DIR/dante-auth.conf"
+  touch "$RUNTIME_DIR/dante-auth.log"
+  chmod 666 "$RUNTIME_DIR/dante-auth.log"
+  nohup $SUDO danted -f "$RUNTIME_DIR/dante-auth.conf" >"$RUNTIME_DIR/dante-auth.stdout" 2>&1 </dev/null &
+  PIDS+=("$!")
+  wait_for_port "$DANTE_AUTH_PORT" "dante auth" "$RUNTIME_DIR/dante-auth.stdout" "$RUNTIME_DIR/dante-auth.log"
+
+  export REAL_PROXY_DANTE_AUTH="127.0.0.1:$DANTE_AUTH_PORT"
+  export REAL_PROXY_DANTE_USER="$DANTE_USER"
+  export REAL_PROXY_DANTE_PASS="$DANTE_PASS"
+  export REAL_PROXY_DANTE_AUTH_LOG="$RUNTIME_DIR/dante-auth.log"
+  EXPECTED_TESTS=6
+else
+  echo "Notice: skipping dante_socks5_auth_read_write_list_64mib_and_errors outside CI (requires creating a temporary system user; set REAL_PROXY_ALLOW_TEMP_USER=1 to opt in locally)."
+  TEST_FILTER_ARGS=(--skip dante_socks5_auth_read_write_list_64mib_and_errors)
+fi
 
 export REAL_PROXY_APACHE="127.0.0.1:$APACHE_PORT"
 export REAL_PROXY_APACHE_AUTH="127.0.0.1:$APACHE_AUTH_PORT"
@@ -185,15 +241,11 @@ export REAL_PROXY_SQUID_CA_CERT="$RUNTIME_DIR/ca.crt"
 export REAL_PROXY_SQUID_LOG="$RUNTIME_DIR/squid-access.log"
 
 export REAL_PROXY_DANTE="127.0.0.1:$DANTE_PORT"
-export REAL_PROXY_DANTE_AUTH="127.0.0.1:$DANTE_AUTH_PORT"
-export REAL_PROXY_DANTE_USER="$DANTE_USER"
-export REAL_PROXY_DANTE_PASS="$DANTE_PASS"
 export REAL_PROXY_DANTE_LOG="$RUNTIME_DIR/dante-noauth.log"
-export REAL_PROXY_DANTE_AUTH_LOG="$RUNTIME_DIR/dante-auth.log"
 
 cd "$REPO_ROOT"
-echo "=== Running real-proxy integration tests (rustls) ==="
-cargo test --test real_proxies -- --ignored --nocapture
+run_cargo_real_proxies "rustls" "$EXPECTED_TESTS" \
+  cargo test --test real_proxies -- --include-ignored --nocapture "${TEST_FILTER_ARGS[@]}"
 
-echo "=== Running real-proxy integration tests (native-tls) ==="
-cargo test --test real_proxies --no-default-features --features native-tls -- --ignored --nocapture
+run_cargo_real_proxies "native-tls" "$EXPECTED_TESTS" \
+  cargo test --test real_proxies --no-default-features --features native-tls -- --include-ignored --nocapture "${TEST_FILTER_ARGS[@]}"

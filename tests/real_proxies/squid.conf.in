@@ -13,10 +13,10 @@ acl authenticated proxy_auth REQUIRED
 
 acl open_ports myportname open_http open_https
 acl auth_ports myportname auth_http auth_https
-acl blocked_host dstdomain blocked.realproxy.invalid
+acl blocked_dst dst 127.0.0.99/32
 acl localnet src 127.0.0.1/32
 
-http_access deny blocked_host
+http_access deny blocked_dst
 http_access allow open_ports localnet
 http_access allow auth_ports localnet authenticated
 http_access deny all

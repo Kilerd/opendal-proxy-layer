@@ -81,6 +81,7 @@ jobs:
   real-proxies:
     name: Real proxies (ubuntu-latest)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
