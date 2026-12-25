@@ -47,9 +47,15 @@ fn read_pem_cert(path: &str) -> Vec<u8> {
 }
 
 async fn assert_log_contains(log_path: &str, needle: &str) {
+    assert_log_line_contains_all(log_path, &[needle]).await;
+}
+
+async fn assert_log_line_contains_all(log_path: &str, needles: &[&str]) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if std::fs::read_to_string(log_path).is_ok_and(|s| s.contains(needle)) {
+        if std::fs::read_to_string(log_path)
+            .is_ok_and(|s| s.lines().any(|l| needles.iter().all(|n| l.contains(n))))
+        {
             return;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -60,7 +66,7 @@ async fn assert_log_contains(log_path: &str, needle: &str) {
                     lines.join("\n")
                 })
                 .unwrap_or_else(|err| format!("<unreadable: {err}>"));
-            panic!("expected proxy log {log_path} to contain {needle:?}, last lines:\n{tail}");
+            panic!("expected {log_path} line with {needles:?}, last lines:\n{tail}");
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -794,7 +800,6 @@ async fn spawn_verified_blocked_origins() -> (S3MockOrigin, S3MockOrigin) {
 struct HttpProxyErrCtx<'a> {
     open_cfg: &'a ProxyConfig,
     proxy_log: &'a str,
-    log_403_marker: &'a str,
     user: &'a str,
     wrong_pass: &'a str,
     http_ep: &'a str,
@@ -832,7 +837,8 @@ async fn verify_http_proxy_common_errors(ctx: &HttpProxyErrCtx<'_>, chk: &ErrChe
         blocked_https.take_requests().is_empty(),
         "blocked HTTPS origin received a request"
     );
-    assert_log_contains(ctx.proxy_log, ctx.log_403_marker).await;
+    let blocked_connect = format!("CONNECT {}", blocked_https.addr);
+    assert_log_line_contains_all(ctx.proxy_log, &[&blocked_connect, "403"]).await;
 
     chk.untagged_status(
         &blocked_http.endpoint(),
@@ -1014,7 +1020,6 @@ async fn squid_error_classification_and_no_secrets_leaked() {
         &HttpProxyErrCtx {
             open_cfg: &open_cfg,
             proxy_log: &squid_log,
-            log_403_marker: "TCP_DENIED/403",
             user: &user,
             wrong_pass: wrong,
             http_ep: &http_ep,
@@ -1129,7 +1134,6 @@ async fn apache_mod_proxy_read_write_list_64mib_and_errors() {
         &HttpProxyErrCtx {
             open_cfg: &cfg_open,
             proxy_log: &ap_log,
-            log_403_marker: "\" 403 ",
             user: &user,
             wrong_pass: wrong,
             http_ep: &http_ep,
