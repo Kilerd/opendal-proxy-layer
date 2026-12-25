@@ -204,8 +204,12 @@ if [ "$RUN_DANTE_AUTH" -eq 1 ]; then
     echo "refusing to modify pre-existing system account: $DANTE_USER" >&2
     exit 1
   fi
-  $SUDO useradd --no-create-home --shell /usr/sbin/nologin "$DANTE_USER"
+  INTERRUPTED=0
+  trap 'INTERRUPTED=1' INT TERM HUP
   CREATED_DANTE_USER="$DANTE_USER"
+  (trap '' INT TERM HUP; $SUDO useradd --no-create-home --shell /usr/sbin/nologin "$DANTE_USER")
+  trap - INT TERM HUP
+  if [ "$INTERRUPTED" -eq 1 ]; then exit 130; fi
   printf '%s:%s\n' "$DANTE_USER" "$DANTE_PASS" | $SUDO chpasswd
 
   render_template "$CONF_DIR/dante-auth.conf.in" "$RUNTIME_DIR/dante-auth.conf"

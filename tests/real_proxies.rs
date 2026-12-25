@@ -755,8 +755,8 @@ impl ErrChecker<'_> {
         }
         let debug = format!("{err:?}");
         assert!(
-            statuses.iter().any(|s| debug.contains(s)),
-            "expected {statuses:?} in {debug}"
+            statuses.iter().any(|s| debug.contains(&format!("status: {s},"))),
+            "expected HTTP status {statuses:?} in {debug}"
         );
         assert_no_secrets(self.creds, &err, cfg, &layer);
     }
